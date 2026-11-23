@@ -95,6 +95,8 @@ import { useAuth } from '../context/AuthContext';
 import { getUsersByRole, UserDetails } from '../services/userService';
 import DragDropZone from '../components/DragDropZone';
 import NotificationStatusIndicator from '../components/NotificationStatusIndicator';
+// [DISABLED] Student progress tracking removed from the product.
+// import CourseLearnerProgressTab from '../components/CourseLearnerProgressTab';
 
 // Optimized StudentListItem component to prevent unnecessary re-renders
 const StudentListItem = React.memo(({ 
@@ -1533,6 +1535,14 @@ const CourseDetail: React.FC = () => {
           </DndContext>
         )}
       </Box>
+
+      {/* [DISABLED] Learner Progress Tab — student progress tracking removed.
+      {isAdmin && id && (
+        <Box sx={{ mt: 4 }}>
+          <CourseLearnerProgressTab courseId={id} />
+        </Box>
+      )}
+      */}
 
       {/* Add Module Dialog */}
       <Dialog open={openModuleDialog} onClose={creatingModule ? undefined : handleCloseModuleDialog} maxWidth="md" fullWidth>

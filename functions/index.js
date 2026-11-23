@@ -57,13 +57,17 @@ exports.notifyContentItemUpdate = contentUpdates.notifyContentItemUpdate;
 exports.markUpdateAsSeen = contentUpdates.markUpdateAsSeen;
 exports.getUnseenUpdatesCount = contentUpdates.getUnseenUpdatesCount;
 
-// Import and export progress tracking functions
-const progress = require("./src/progress");
-exports.onContentItemWrite = progress.onContentItemWrite;
-exports.onCourseProgressWrite = progress.onCourseProgressWrite;
-exports.onStreakWrite = progress.onStreakWrite;
-exports.onModuleContentChange = progress.onModuleContentChange;
-exports.recordProgress = progress.recordProgress;
+// [DISABLED] Student progress tracking removed from the product.
+// NOTE: deploying with these exports commented out DELETES the corresponding
+// deployed functions (onContentItemWrite, onCourseProgressWrite, onStreakWrite,
+// onModuleContentChange, onUserAssignmentChange, recordProgress).
+// const progress = require("./src/progress");
+// exports.onContentItemWrite = progress.onContentItemWrite;
+// exports.onCourseProgressWrite = progress.onCourseProgressWrite;
+// exports.onStreakWrite = progress.onStreakWrite;
+// exports.onModuleContentChange = progress.onModuleContentChange;
+// exports.onUserAssignmentChange = progress.onUserAssignmentChange;
+// exports.recordProgress = progress.recordProgress;
 
 // Export notification functions
 exports.sendChatNotification = notifications.sendChatNotification;

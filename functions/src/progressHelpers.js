@@ -5,6 +5,23 @@
 
 const CONTENT_TYPES = ["videos", "pdfs", "notes", "audios", "images", "links"];
 
+/**
+ * Error with a Firebase-style `code` ("invalid-argument" | "not-found") so the
+ * callable can map it to the right HttpsError. Permanent client errors only —
+ * anything that is NOT a ProgressError must surface as `internal` (retryable).
+ */
+class ProgressError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "ProgressError";
+    this.code = code;
+  }
+}
+
+// Plausible video duration bounds (seconds) for server-stored durations.
+const MIN_PLAUSIBLE_DURATION_S = 10;
+const MAX_PLAUSIBLE_DURATION_S = 12 * 60 * 60;
+
 const TYPE_BY_KEY = {
   videos: "video",
   pdfs: "pdf",
@@ -203,18 +220,23 @@ function evaluateVideoProgress({
       seg.start < 0 ||
       seg.end < seg.start
     ) {
-      throw new Error("Invalid segment data.");
+      throw new ProgressError("invalid-argument", "Invalid segment data.");
     }
   }
 
   // Cap segment count to prevent abuse
   if (newSegments.length > 500) {
-    throw new Error("Too many segments.");
+    throw new ProgressError("invalid-argument", "Too many segments.");
   }
 
   // Validate server duration if provided
+  // Sanity range: a duration stored in minutes/ms or typo'd would otherwise let
+  // clamping award completion after a few seconds (or never). Out-of-range is
+  // treated as unknown, so completion is denied and a warning is logged.
   const hasServerDuration =
-    Number.isFinite(serverDuration) && serverDuration > 0;
+    Number.isFinite(serverDuration) &&
+    serverDuration >= MIN_PLAUSIBLE_DURATION_S &&
+    serverDuration <= MAX_PLAUSIBLE_DURATION_S;
   const totalDuration = hasServerDuration ? serverDuration : 0;
 
   // Clamp segment ends to duration instead of throwing on > 110%.
@@ -383,7 +405,96 @@ function trimSegmentsToTotal(segments, maxTotal) {
   return result;
 }
 
+/**
+ * Pure core of the recordProgress transaction. No Firestore access.
+ *
+ * Timestamps: `now` is a Timestamp-like object (opaque here). The video
+ * `lastServerCheckAt` is returned as milliseconds in `update.videoProgress`;
+ * the caller converts it to a Timestamp.
+ *
+ * Guarantees (B1/B2):
+ *  - rejects a contentType that doesn't match the module item's real type
+ *  - completion is monotonic: status/completedAt are never regressed or re-stamped
+ *  - video progress is always evaluated (even on `start` with no payload)
+ *  - PDF uses a high-water-mark page
+ *
+ * @throws {Error} on type mismatch or malformed video data (caller wraps as HttpsError)
+ */
+function computeContentItemUpdate({
+  existing, contentType, action, progressData, found, now, nowMs, threshold,
+  ids,
+}) {
+  if (!found) throw new ProgressError("not-found", "Content item not found in module.");
+  if (found.type !== contentType) {
+    throw new ProgressError("invalid-argument", `Content type mismatch: item is ${found.type}, request says ${contentType}.`);
+  }
+  const pd = progressData && typeof progressData === "object" ? progressData : {};
+
+  let status = existing?.status === "completed" ? "completed" : "in_progress";
+  let completedAt = existing?.completedAt ?? null;
+  const markDone = () => {
+    status = "completed";
+    if (!completedAt) completedAt = now;
+  };
+
+  let capped = false;
+  let needsDurationWarning = false;
+  const update = {
+    ...ids,
+    contentType,
+    lastAccessedAt: now,
+    firstAccessedAt: existing?.firstAccessedAt ?? now,
+    viewCount: (existing?.viewCount ?? 0) + (action === "start" ? 1 : 0),
+    totalTimeSpent: existing?.totalTimeSpent ?? 0,
+  };
+
+  if (contentType === "video") {
+    const v = evaluateVideoProgress({
+      existing,
+      incomingSegments: pd.watchedSegments,
+      serverDuration: found.item.duration || 0,
+      nowMs,
+      threshold,
+      action,
+      currentPosition: pd.currentPosition ?? existing?.videoProgress?.currentPosition ?? 0,
+    });
+    if (v.completedAt) markDone();
+    capped = v.capped;
+    needsDurationWarning = v.needsDurationWarning;
+    update.videoProgress = {
+      currentPosition: v.currentPosition,
+      totalDuration: v.totalDuration,
+      percentageWatched: v.percentageWatched,
+      watchedSegments: v.watchedSegments,
+      lastWatchedAt: now,
+      lastServerCheckAt: v.lastServerCheckAt, // ms — caller converts
+    };
+  } else if (contentType === "pdf") {
+    const okPage = (n) => Number.isInteger(n) && n >= 1 && n <= 5000;
+    const prev = existing?.documentProgress;
+    const totalPages = found.item.pageCount
+      ?? prev?.totalPages
+      ?? (okPage(pd.totalPages) ? pd.totalPages : null);
+    const furthest = Math.max(prev?.currentPage ?? 0, okPage(pd.currentPage) ? pd.currentPage : 0);
+    if (totalPages && furthest >= totalPages) markDone();
+    update.documentProgress = {
+      currentPage: furthest,
+      totalPages: totalPages ?? 0,
+      percentageRead: totalPages ? Math.min(100, Math.round((furthest / totalPages) * 100)) : 0,
+      lastReadAt: now,
+    };
+  } else if (action === "complete") {
+    markDone();
+  }
+
+  update.status = status;
+  update.completedAt = completedAt;
+  return { update, status, capped, needsDurationWarning };
+}
+
 module.exports = {
+  ProgressError,
+  computeContentItemUpdate,
   computeModuleSummary,
   mergeSegments,
   sumSegments,
@@ -396,5 +507,7 @@ module.exports = {
   takeEarliest,
   CONTENT_TYPES,
   TYPE_BY_KEY,
+  MIN_PLAUSIBLE_DURATION_S,
+  MAX_PLAUSIBLE_DURATION_S,
 };
 

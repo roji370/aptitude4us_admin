@@ -40,7 +40,8 @@ import { getUsersByRole } from '../services/userService';
 import { getActiveCourses, getModuleStatsByCourseId, getModulesByCourseId } from '../services/courseService';
 import { getPendingDeletionCount } from '../services/dataPurgeService';
 import { getActiveSubscriptions, getExpiringSubscriptions, getUserSubscriptions } from '../services/subscriptionService';
-import DashboardProgressWidgets from '../components/DashboardProgressWidgets';
+// [DISABLED] Student progress tracking removed from the product.
+// import DashboardProgressWidgets from '../components/DashboardProgressWidgets';
 
 interface DashboardStats {
   totalStudents: number;
@@ -624,6 +625,12 @@ const Dashboard: React.FC = () => {
           </Box>
         </Card>
       </Box>
+
+      {/* [DISABLED] Progress Insights Widgets — student progress tracking removed.
+      <Box sx={{ mt: 1, mb: 1 }}>
+        <DashboardProgressWidgets loading={loading} />
+      </Box>
+      */}
 
       {/* Main Split View: Left (Candidates 7 cols) & Right (Courses 5 cols) */}
       <Box

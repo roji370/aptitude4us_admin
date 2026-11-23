@@ -55,6 +55,8 @@ import { SubscriptionPlan } from '../types/subscription';
 import NotificationStatusIndicator from '../components/NotificationStatusIndicator';
 import { useAuth } from '../context/AuthContext';
 import SubscriptionCard from '../components/SubscriptionCard';
+// [DISABLED] Student progress tracking removed from the product.
+// import StudentProgressSection from '../components/StudentProgressSection';
 import { DatePicker } from '@mui/x-date-pickers/DatePicker';
 import { LocalizationProvider } from '@mui/x-date-pickers/LocalizationProvider';
 import { AdapterDateFns } from '@mui/x-date-pickers/AdapterDateFns';
@@ -753,7 +755,15 @@ const UserDetail: React.FC = () => {
         </Paper>
       )}
 
-      {/* Show course assignment for students and admins */}
+      {/* [DISABLED] Student progress section — student progress tracking removed.
+      {(user?.role === 'student' || user?.role === 'admin') && id && (
+        <Box sx={{ mb: 4 }}>
+          <StudentProgressSection userId={id} displayName={user?.displayName} />
+        </Box>
+      )}
+      */}
+
+      {/* Course Access & Assignments */}
       {(user?.role === 'student' || user?.role === 'admin') && (
         <Paper elevation={0} sx={{ p: 3.5, borderRadius: '16px', border: '1px solid #E2E8F0', bgcolor: '#FFFFFF' }}>
           <Typography variant="h6" gutterBottom sx={{ fontWeight: 600, color: '#071A52' }}>

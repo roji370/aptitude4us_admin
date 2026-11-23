@@ -18,10 +18,9 @@ const admin = require("firebase-admin");
 const logger = require("firebase-functions/logger");
 const {
   computeModuleSummary,
-  mergeSegments,
-  sumSegments,
   findContentItemWithType,
-  evaluateVideoProgress,
+  computeContentItemUpdate,
+  ProgressError,
 } = require("./progressHelpers");
 
 const db = admin.firestore();
@@ -100,42 +99,14 @@ exports.onCourseProgressWrite = onDocumentWritten(
     if (!event.data?.after?.exists) return;
 
     try {
-      // Read assigned courses from user doc so unstarted courses count as 0%.
+      // Assigned-but-unstarted courses count as 0%; deleted courses are ignored.
       const userDoc = await db.doc(`users/${userId}`).get();
       if (!userDoc.exists) {
         logger.info(`Skipping examReadiness update — user ${userId} doc gone`);
         return;
       }
-      const assignedCourseIds = userDoc.data().assignedCourseIds ?? [];
-
-      const snap = await db
-        .collection(`progress/${userId}/${COURSE_PROGRESS_SUBCOLLECTION}`)
-        .get();
-
-      // Index existing courseProgress docs by courseId
-      const byId = new Map();
-      snap.forEach((d) => byId.set(d.id, d.data()));
-
-      let weightedSum = 0;
-      let totalWeight = 0;
-      let completed = 0;
-      let maxActivityMs = 0;
-
-      // Loop over assigned courses, not just existing progress docs.
-      // Unstarted courses contribute weight * 0% to the average.
-      for (const cid of assignedCourseIds) {
-        const cp = byId.get(cid);
-        const w = (cp && typeof cp.weight === "number") ? cp.weight : 1;
-        weightedSum += w * (cp?.completionPercentage ?? 0);
-        totalWeight += w;
-        if (cp?.status === "completed") completed++;
-        const t = cp?.lastActivityAt?.toMillis?.() ?? 0;
-        if (t > maxActivityMs) maxActivityMs = t;
-      }
-
-      const examReadiness = totalWeight > 0
-        ? Math.round(weightedSum / totalWeight)
-        : 0;
+      const { examReadiness, completed, maxActivityMs, started, assigned } =
+        await computeReadinessForUser(userId, userDoc.data().assignedCourseIds ?? []);
 
       const userUpdate = {
         examReadiness,
@@ -146,9 +117,16 @@ exports.onCourseProgressWrite = onDocumentWritten(
         userUpdate.lastActivityAt = admin.firestore.Timestamp.fromMillis(maxActivityMs);
       }
 
+      const cur = userDoc.data();
+      const sameActivity = userUpdate.lastActivityAt === undefined ||
+        cur.lastActivityAt?.toMillis?.() === userUpdate.lastActivityAt.toMillis();
+      if (cur.examReadiness === examReadiness &&
+          cur.totalCoursesCompleted === completed && sameActivity) {
+        return; // nothing changed — avoid a pointless user-doc write
+      }
       await db.doc(`users/${userId}`).update(userUpdate);
 
-      logger.info(`Updated examReadiness=${examReadiness} for user ${userId} (${assignedCourseIds.length} assigned, ${byId.size} started)`);
+      logger.info(`Updated examReadiness=${examReadiness} for user ${userId} (${assigned} assigned, ${started} started)`);
     } catch (err) {
       // Grpc code 5 = NOT_FOUND — user doc was deleted; swallow.
       if (err.code === 5) {
@@ -216,8 +194,8 @@ exports.onUserAssignmentChange = onDocumentUpdated(
     if (!before || !after) return;
 
     // Only fire when assignedCourseIds actually changed
-    const prevIds = JSON.stringify((before.assignedCourseIds ?? []).sort());
-    const newIds = JSON.stringify((after.assignedCourseIds ?? []).sort());
+    const prevIds = JSON.stringify([...(before.assignedCourseIds ?? [])].sort());
+    const newIds = JSON.stringify([...(after.assignedCourseIds ?? [])].sort());
     if (prevIds === newIds) return;
 
     const userId = event.params.userId;
@@ -225,29 +203,8 @@ exports.onUserAssignmentChange = onDocumentUpdated(
     if (after.role !== "student") return;
 
     try {
-      const assignedCourseIds = after.assignedCourseIds ?? [];
-      const snap = await db
-        .collection(`progress/${userId}/${COURSE_PROGRESS_SUBCOLLECTION}`)
-        .get();
-
-      const byId = new Map();
-      snap.forEach((d) => byId.set(d.id, d.data()));
-
-      let weightedSum = 0;
-      let totalWeight = 0;
-      let completed = 0;
-
-      for (const cid of assignedCourseIds) {
-        const cp = byId.get(cid);
-        const w = (cp && typeof cp.weight === "number") ? cp.weight : 1;
-        weightedSum += w * (cp?.completionPercentage ?? 0);
-        totalWeight += w;
-        if (cp?.status === "completed") completed++;
-      }
-
-      const examReadiness = totalWeight > 0
-        ? Math.round(weightedSum / totalWeight)
-        : 0;
+      const { examReadiness, completed } =
+        await computeReadinessForUser(userId, after.assignedCourseIds ?? []);
 
       await db.doc(`users/${userId}`).update({
         examReadiness,
@@ -463,7 +420,6 @@ exports.recordProgress = onCall(
       throw new HttpsError("invalid-argument",
         `Content type mismatch: item is ${found.type}, request says ${contentType}.`);
     }
-    const serverContentItem = found.item;
 
     const now = admin.firestore.Timestamp.now();
     const contentItemRef = db.doc(`progress/${userId}/contentItems/${contentId}`);
@@ -471,106 +427,53 @@ exports.recordProgress = onCall(
     // Pre-fetch threshold outside the transaction (cached, read-only)
     const threshold = contentType === "video" ? await getVideoThreshold() : 0;
 
-    // Wrap the contentItems read+write in a transaction so two concurrent
-    // calls (retry overlapping original, or two devices) can't both receive
+    // Transaction wraps read+write so two concurrent calls can't both receive
     // the full wall-clock allowance from the same `existing` snapshot.
-    //
-    // B2: Completion is monotonic — once completed, status stays "completed"
-    // and completedAt is never re-stamped. Reopening finished content does
-    // NOT un-complete it.
+    // All decision logic lives in the pure computeContentItemUpdate (tested).
     const result = await db.runTransaction(async (tx) => {
       const existingSnap = await tx.get(contentItemRef);
       const existing = existingSnap.exists ? existingSnap.data() : null;
 
-      // B2: preserve existing completion — never regress
-      let status = existing?.status === "completed" ? "completed" : "in_progress";
-      let completedAt = existing?.completedAt ?? null;
-      const markDone = () => {
-        status = "completed";
-        if (!completedAt) completedAt = now; // only stamp once
-      };
-
-      let capped = false;
-      const updatePayload = {
-        userId,
-        courseId,
-        moduleId,
-        contentId,
-        contentType,
-        lastAccessedAt: now,
-        firstAccessedAt: existing?.firstAccessedAt || now,
-        viewCount: (existing?.viewCount || 0) + (action === "start" ? 1 : 0),
-        totalTimeSpent: existing?.totalTimeSpent || 0,
-      };
-
-      if (contentType === "video") {
-        // B2: always evaluate video progress, even on "start" with no payload,
-        // so lastServerCheckAt is set for the first heartbeat.
-        let videoResult;
-        try {
-          videoResult = evaluateVideoProgress({
-            existing,
-            incomingSegments: progressData.watchedSegments,
-            serverDuration: serverContentItem.duration || 0,
-            nowMs: Date.now(),
-            threshold,
-            action,
-            currentPosition: progressData.currentPosition ?? existing?.videoProgress?.currentPosition ?? 0,
-          });
-        } catch (err) {
-          throw new HttpsError("invalid-argument", err.message);
-        }
-
-        if (videoResult.completedAt) markDone();
-        capped = videoResult.capped;
-
-        if (videoResult.needsDurationWarning) {
-          logger.warn(
-            `Video completion denied for ${contentId} — no server-known duration. ` +
-            `Add duration to the content item in module ${moduleId}.`
-          );
-        }
-
-        updatePayload.videoProgress = {
-          currentPosition: videoResult.currentPosition,
-          totalDuration: videoResult.totalDuration,
-          percentageWatched: videoResult.percentageWatched,
-          watchedSegments: videoResult.watchedSegments,
-          lastWatchedAt: now,
-          lastServerCheckAt: admin.firestore.Timestamp.fromMillis(videoResult.lastServerCheckAt),
-        };
-      } else if (contentType === "pdf") {
-        // B2: track high-water-mark page — never regress
-        const okPage = (n) => Number.isInteger(n) && n >= 1 && n <= 5000;
-        const prev = existing?.documentProgress;
-        const totalPages = serverContentItem.pageCount
-          ?? prev?.totalPages
-          ?? (okPage(progressData.totalPages) ? progressData.totalPages : null);
-        const furthest = Math.max(
-          prev?.currentPage ?? 0,
-          okPage(progressData.currentPage) ? progressData.currentPage : 0
-        );
-        if (totalPages && furthest >= totalPages) markDone();
-
-        updatePayload.documentProgress = {
-          currentPage: furthest,
-          totalPages: totalPages ?? 0,
-          percentageRead: totalPages
-            ? Math.min(100, Math.round((furthest / totalPages) * 100))
-            : 0,
-          lastReadAt: now,
-        };
-      } else if (action === "complete") {
-        // Non-video, non-PDF: explicit "complete" action
-        markDone();
+      let out;
+      try {
+        out = computeContentItemUpdate({
+          existing, contentType, action, progressData, found, now,
+          nowMs: Date.now(), threshold,
+          ids: { userId, courseId, moduleId, contentId },
+        });
+      } catch (err) {
+        // Only typed, permanent client errors map to 4xx. Anything else is a
+        // bug/transient failure and must reach the client as `internal` so
+        // the Flutter client retries instead of dropping the update.
+        if (err instanceof ProgressError) throw new HttpsError(err.code, err.message);
+        throw err;
       }
 
-      updatePayload.status = status;
-      updatePayload.completedAt = completedAt;
+      // Audit-only: compare the player-reported duration with the stored one.
+      // Never used for completion.
+      const reported = progressData?.reportedDuration;
+      const stored = found.item.duration;
+      if (contentType === "video" && Number.isFinite(reported) && Number.isFinite(stored) &&
+          stored > 0 && Math.abs(reported - stored) / stored > 0.2) {
+        logger.warn(
+          `Duration mismatch for ${contentId}: stored=${stored}s reported=${reported}s ` +
+          `(module ${moduleId}). Check the stored duration.`
+        );
+      }
 
-      tx.set(contentItemRef, updatePayload, { merge: true });
+      if (out.needsDurationWarning) {
+        logger.warn(
+          `Video completion denied for ${contentId} — no server-known duration. ` +
+          `Add duration to the content item in module ${moduleId}.`
+        );
+      }
+      if (out.update.videoProgress) {
+        out.update.videoProgress.lastServerCheckAt =
+          admin.firestore.Timestamp.fromMillis(out.update.videoProgress.lastServerCheckAt);
+      }
 
-      return { status, capped };
+      tx.set(contentItemRef, out.update, { merge: true });
+      return { status: out.status, capped: out.capped };
     });
 
     // B3: Initialize courseProgress doc only on "start" action.
@@ -700,16 +603,15 @@ async function recalculateCourseProgress(userId, courseId) {
     completedAt: derivedCompletedAt,
   };
 
-  // Skip no-op writes: if status, percentage, and resume pointer haven't
-  // changed, don't write. This reduces write amplification from heartbeats.
-  if (
-    prevData.status === newData.status &&
-    prevData.completionPercentage === newData.completionPercentage &&
-    prevData.lastAccessedContentId === newData.lastAccessedContentId &&
-    prevData.lastAccessedModuleId === newData.lastAccessedModuleId
-  ) {
-    return; // nothing meaningful changed
-  }
+  // Skip no-op writes by comparing the full new doc with the previous one,
+  // ignoring `updatedAt`. (Comparing only status/percentage would miss module
+  // total changes that leave the rounded percentage unchanged.)
+  const norm = (v) => JSON.stringify(v, (_, x) =>
+    x && typeof x.toMillis === "function" ? x.toMillis() : x);
+  const { updatedAt: _ignoreNew, ...newCmp } = newData;
+  const prevCmp = {};
+  for (const k of Object.keys(newCmp)) prevCmp[k] = prevData[k] ?? null;
+  if (norm(newCmp) === norm(prevCmp)) return;
 
   await cpRef.update(newData);
 }
@@ -764,6 +666,44 @@ async function initializeCourseProgressDoc(userId, courseId) {
 }
 
 /**
+ * Weighted exam readiness over ASSIGNED courses that still exist.
+ * Unstarted courses contribute 0%. Deleted courses left in assignedCourseIds
+ * are ignored so they can't drag the score down.
+ */
+async function computeReadinessForUser(userId, assignedCourseIds) {
+  const ids = [...new Set(assignedCourseIds)];
+  let existingIds = new Set();
+  if (ids.length > 0) {
+    const courseSnaps = await db.getAll(...ids.map((id) => db.doc(`courses/${id}`)));
+    existingIds = new Set(courseSnaps.filter((c) => c.exists).map((c) => c.id));
+  }
+  const snap = await db.collection(`progress/${userId}/${COURSE_PROGRESS_SUBCOLLECTION}`).get();
+  const byId = new Map();
+  snap.forEach((d) => byId.set(d.id, d.data()));
+
+  let weightedSum = 0;
+  let totalWeight = 0;
+  let completed = 0;
+  let maxActivityMs = 0;
+  let assigned = 0;
+  for (const cid of ids) {
+    if (!existingIds.has(cid)) continue;
+    assigned++;
+    const cp = byId.get(cid);
+    const w = cp && typeof cp.weight === "number" ? cp.weight : 1;
+    weightedSum += w * (cp?.completionPercentage ?? 0);
+    totalWeight += w;
+    if (cp?.status === "completed") completed++;
+    const t = cp?.lastActivityAt?.toMillis?.() ?? 0;
+    if (t > maxActivityMs) maxActivityMs = t;
+  }
+  return {
+    examReadiness: totalWeight > 0 ? Math.round(weightedSum / totalWeight) : 0,
+    completed, maxActivityMs, assigned, started: byId.size,
+  };
+}
+
+/**
  * Record daily activity for streak tracking.
  */
 async function recordDailyActivity(userId) {
@@ -775,6 +715,11 @@ async function recordDailyActivity(userId) {
     const now = admin.firestore.Timestamp.now();
     const nowDate = now.toDate();
     const todayStr = formatDateInTimezone(nowDate, timezone);
+
+    // Cheap exit using the already-read user doc (mirrored from streaks by
+    // onStreakWrite). A stale mirror only causes extra work — the transaction
+    // below re-checks authoritatively — never a wrong streak.
+    if (userDoc.exists && userDoc.data().lastActivityDate === todayStr) return;
 
     const ref = db.doc(`streaks/${userId}`);
 
@@ -859,3 +804,6 @@ function formatDateInTimezone(date, timezone) {
   const d = String(date.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
 }
+
+// Internal helpers exposed for one-off maintenance scripts (not Cloud Functions).
+exports._internal = { recalculateCourseProgress, computeReadinessForUser };

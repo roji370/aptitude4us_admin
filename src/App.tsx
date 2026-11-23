@@ -32,8 +32,9 @@ const SubscriptionDashboard = lazy(() => import('./pages/SubscriptionDashboard')
 const SubscriptionManagement = lazy(() => import('./pages/SubscriptionManagement'));
 const SubscriptionDetail = lazy(() => import('./pages/SubscriptionDetail'));
 
-// Progress deep-dive page
-const StudentProgressDetail = lazy(() => import('./pages/StudentProgressDetail'));
+// [DISABLED] Student progress tracking removed from the product.
+// // Progress deep-dive page
+// const StudentProgressDetail = lazy(() => import('./pages/StudentProgressDetail'));
 
 // Piracy Tracking page
 const PiracyTracking = lazy(() => import('./pages/PiracyTracking'));
@@ -255,6 +256,7 @@ const AppContent: React.FC = () => {
           }
         />
 
+        {/* [DISABLED] Student progress tracking removed from the product.
         <Route
           path="/users/:id/progress"
           element={
@@ -267,6 +269,7 @@ const AppContent: React.FC = () => {
             </ProtectedRoute>
           }
         />
+        */}
 
         <Route
           path="/users/:id"
