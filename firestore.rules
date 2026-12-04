@@ -196,8 +196,10 @@ service cloud.firestore {
       // We must guard against that to avoid a null-dereference denial, which
       // would also break transaction.get() inside markContentAsViewed() and
       // prevent the one-time view record from ever being written.
+      // Admins must be able to read (query) every record so that disabling
+      // one-time view can find and delete all students' view records.
       allow read: if isAuthenticated() &&
-        (resource == null || resource.data.userId == request.auth.uid);
+        (isAdmin() || resource == null || resource.data.userId == request.auth.uid);
 
       // Users can only create records for themselves.
       allow create: if isAuthenticated()
