@@ -743,8 +743,14 @@ const ModuleDetail: React.FC = () => {
       // When disabling one-time view, clear all student view records so
       // re-enabling later gives everyone a fresh view instead of "expired".
       let clearedCount = 0;
+      let resetFailed = false;
       if (!isOneTimeView) {
-        clearedCount = await clearOneTimeViewRecords(contentId);
+        try {
+          clearedCount = await clearOneTimeViewRecords(contentId);
+        } catch (clearErr) {
+          console.error('Failed to reset student view records:', clearErr);
+          resetFailed = true;
+        }
       }
 
       setModule({
@@ -755,14 +761,16 @@ const ModuleDetail: React.FC = () => {
       // Find the item title for the status message
       const itemTitle = module.content[contentType].find(item => item.id === contentId)?.title || 'Content';
 
-      const resetNote = !isOneTimeView && clearedCount > 0
-        ? ` (${clearedCount} student view record${clearedCount === 1 ? '' : 's'} reset)`
-        : '';
+      const resetNote = resetFailed
+        ? ' (WARNING: failed to reset student view records — students may still be blocked)'
+        : !isOneTimeView && clearedCount > 0
+          ? ` (${clearedCount} student view record${clearedCount === 1 ? '' : 's'} reset)`
+          : '';
       setStatusMessage({
         text: isOneTimeView
           ? `🔒 One-Time View enabled for "${itemTitle}"`
           : `🔓 One-Time View disabled for "${itemTitle}"${resetNote}`,
-        type: 'success'
+        type: resetFailed ? 'error' : 'success'
       });
     } catch (error: unknown) {
       console.error('Error updating one-time view state:', error);

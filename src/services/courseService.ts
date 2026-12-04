@@ -1735,7 +1735,7 @@ export const clearOneTimeViewRecords = async (contentId: string): Promise<number
     return deletedCount;
   } catch (error) {
     console.error(`❌ Error clearing one-time view records for ${contentId}:`, error);
-    // Don't throw — this is a best-effort cleanup; the toggle itself should still succeed.
-    return 0;
+    // Re-throw so the UI can tell the admin the reset failed (students would stay locked out).
+    throw error;
   }
 }; 
