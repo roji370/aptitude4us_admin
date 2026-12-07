@@ -39,8 +39,7 @@ export interface Course {
   description: string;
   category: string;
   thumbnailUrl: string;
-  isActive: boolean; // Legacy field, kept for backward compatibility
-  isPublished: boolean; // New field for consistent naming with modules
+  isPublished: boolean; // Single visibility flag (replaces legacy isActive)
   isPinned?: boolean; // New field for pinning courses
   createdAt: Date;
   updatedAt: Date;
@@ -89,7 +88,6 @@ const courseConverter = {
       description: course.description,
       category: course.category,
       thumbnailUrl: course.thumbnailUrl || '',
-      isActive: course.isActive,
       isPublished: course.isPublished,
       isPinned: course.isPinned || false,
       createdAt: Timestamp.fromDate(course.createdAt),
@@ -106,8 +104,8 @@ const courseConverter = {
       description: data.description,
       category: data.category,
       thumbnailUrl: data.thumbnailUrl,
-      isActive: data.isActive !== undefined ? data.isActive : true, // Backward compatibility
-      isPublished: data.isPublished !== undefined ? data.isPublished : data.isActive !== undefined ? data.isActive : true, // Use isPublished if available, fallback to isActive, default to true
+      // Fall back to legacy isActive for old documents, default to true
+      isPublished: data.isPublished !== undefined ? data.isPublished : data.isActive !== undefined ? data.isActive : true,
       isPinned: data.isPinned || false,
       createdAt: data.createdAt.toDate(),
       updatedAt: data.updatedAt.toDate()
@@ -196,32 +194,21 @@ export const getCourses = async (): Promise<Course[]> => {
   }
 };
 
+// Courses visible to students (published). Filtered client-side so legacy
+// documents without an isPublished field (see courseConverter) are handled too,
+// and no composite Firestore index is required.
 export const getActiveCourses = async (): Promise<Course[]> => {
   try {
-    const coursesRef = collection(db, 'courses').withConverter(courseConverter);
-    const q = query(coursesRef, where('isActive', '==', true), orderBy('createdAt', 'desc'));
-    const querySnapshot = await getDocs(q);
-
-    return querySnapshot.docs.map((doc) => doc.data() as Course);
-  } catch (error) {
-    console.error('Error getting active courses:', error);
-    throw error;
-  }
-};
-
-// Get published courses for students
-export const getPublishedCourses = async (): Promise<Course[]> => {
-  try {
-    const coursesRef = collection(db, 'courses').withConverter(courseConverter);
-    const q = query(coursesRef, where('isPublished', '==', true), orderBy('createdAt', 'desc'));
-    const querySnapshot = await getDocs(q);
-
-    return querySnapshot.docs.map((doc) => doc.data() as Course);
+    const courses = await getCourses();
+    return courses.filter((course) => course.isPublished);
   } catch (error) {
     console.error('Error getting published courses:', error);
     throw error;
   }
 };
+
+// Get published courses for students
+export const getPublishedCourses = getActiveCourses;
 
 export const getCourseById = async (id: string): Promise<Course | null> => {
   try {
@@ -244,9 +231,7 @@ export const createCourse = async (courseData: Omit<Course, 'id' | 'createdAt' |
     const course = {
       ...courseData,
       thumbnailUrl: courseData.thumbnailUrl || '', // Firestore rejects undefined values
-      // Ensure both fields are set for new courses
-      isActive: courseData.isActive !== undefined ? courseData.isActive : true,
-      isPublished: courseData.isPublished !== undefined ? courseData.isPublished : courseData.isActive !== undefined ? courseData.isActive : true,
+      isPublished: courseData.isPublished !== undefined ? courseData.isPublished : true,
       isPinned: courseData.isPinned || false, // Default to unpinned for new courses
       createdAt: new Date(),
       updatedAt: new Date()
@@ -273,18 +258,10 @@ export const updateCourse = async (id: string, courseData: Partial<Omit<Course, 
   try {
     const courseRef = doc(db, 'courses', id);
 
-    // Ensure both fields are updated when one is changed
     const updateData: any = {
       ...courseData,
       updatedAt: new Date()
     };
-
-    // Sync isActive and isPublished fields
-    if (courseData.isActive !== undefined && courseData.isPublished === undefined) {
-      updateData.isPublished = courseData.isActive;
-    } else if (courseData.isPublished !== undefined && courseData.isActive === undefined) {
-      updateData.isActive = courseData.isPublished;
-    }
 
     await updateDoc(courseRef, updateData);
   } catch (error) {
@@ -317,11 +294,10 @@ export const toggleCoursePinStatus = async (courseId: string): Promise<boolean> 
 
 export const deleteCourse = async (id: string): Promise<void> => {
   try {
-    // Soft delete - set both isActive and isPublished to false
+    // Soft delete - unpublish the course
     const courseRef = doc(db, 'courses', id);
 
     await updateDoc(courseRef, {
-      isActive: false,
       isPublished: false,
       updatedAt: new Date()
     });

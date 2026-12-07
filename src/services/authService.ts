@@ -7,7 +7,7 @@ import {
   updatePassword as firebaseUpdatePassword
 } from 'firebase/auth';
 import type { User as FirebaseUser } from 'firebase/auth';
-import { doc, getDoc, updateDoc, collection, query, where, getDocs, Timestamp } from 'firebase/firestore';
+import { doc, getDoc, updateDoc, collection, getDocs, Timestamp } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from '../firebase/config';
 import { validateUserDevice, registerUserDevice } from './deviceRestrictionService';
@@ -540,13 +540,15 @@ async function validateCourseIds(courseIds: string[]): Promise<string[]> {
     
     // Query all courses at once for better performance
     const coursesRef = collection(db, 'courses');
-    const q = query(coursesRef, where('isActive', '==', true));
-    const snapshot = await getDocs(q);
+    const snapshot = await getDocs(coursesRef);
     
-    // Create a map of valid course IDs for O(1) lookup
+    // Create a map of valid (published) course IDs for O(1) lookup.
+    // Legacy docs without isPublished fall back to isActive, then default to published.
     const validCourseMap = new Map();
     snapshot.forEach(doc => {
-      validCourseMap.set(doc.id, true);
+      const data = doc.data();
+      const published = data.isPublished ?? data.isActive ?? true;
+      if (published) validCourseMap.set(doc.id, true);
     });
     
     // Check each course ID against our map
@@ -554,7 +556,7 @@ async function validateCourseIds(courseIds: string[]): Promise<string[]> {
       if (validCourseMap.has(courseId)) {
         validCourseIds.push(courseId);
       } else {
-        console.warn(`Course ID ${courseId} does not exist or is not active`);
+        console.warn(`Course ID ${courseId} does not exist or is not published`);
       }
     }
     
