@@ -432,7 +432,7 @@ const CourseDetail: React.FC = () => {
     })
   );
   
-  // Function to handle toggling course active state
+  // Saving state for course published toggle
   const [updatingActiveState, setUpdatingActiveState] = useState(false);
   
   // Bulk allocation state
@@ -705,36 +705,6 @@ const CourseDetail: React.FC = () => {
     }
   };
   
-  const handleToggleActive = async () => {
-    if (!id || !course) return;
-    
-    try {
-      setUpdatingActiveState(true);
-      const newActiveState = !course.isActive;
-      
-      await updateCourse(id, {
-        isActive: newActiveState
-      });
-      
-      setCourse({
-        ...course,
-        isActive: newActiveState
-      });
-      
-      setSaveSuccess(true);
-      
-      // Clear success message after 3 seconds
-      setTimeout(() => {
-        setSaveSuccess(false);
-      }, 3000);
-    } catch (error) {
-      console.error('Error updating course active state:', error);
-      setError('Failed to update course status');
-    } finally {
-      setUpdatingActiveState(false);
-    }
-  };
-
   const handleTogglePublished = async () => {
     if (!id || !course) return;
     
@@ -1405,38 +1375,10 @@ const CourseDetail: React.FC = () => {
         <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 2 }}>
         <Typography variant="h6" gutterBottom sx={{ fontWeight: 600, color: '#071A52' }}>
           {course?.category}
-          {isAdmin && (
-            <Chip 
-              label={course?.isActive ? 'Active' : 'Inactive'} 
-              size="small"
-              sx={{ 
-                ml: 2,
-                fontWeight: 600,
-                fontSize: '0.75rem',
-                borderRadius: '6px',
-                bgcolor: course?.isActive ? 'rgba(0, 107, 95, 0.1)' : 'rgba(220, 38, 38, 0.1)',
-                color: course?.isActive ? '#006B5F' : '#DC2626'
-              }}
-            />
-          )}
         </Typography>
           
           {isAdmin && (
             <Box sx={{ display: 'flex', gap: 2, ml: 2 }}>
-              <Tooltip title={course?.isActive ? "Set course as inactive" : "Set course as active"}>
-                <FormControlLabel
-                  control={
-                    <Switch
-                      checked={course?.isActive || false}
-                      onChange={handleToggleActive}
-                      disabled={updatingActiveState}
-                      color={course?.isActive ? "primary" : "default"}
-                    />
-                  }
-                  label={updatingActiveState ? "Saving..." : (course?.isActive ? "Active" : "Inactive")}
-                />
-              </Tooltip>
-              
               <Tooltip title={course?.isPublished ? "Hide from students (draft mode)" : "Show to students (published)"}>
                 <FormControlLabel
                   control={

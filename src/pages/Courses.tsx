@@ -56,7 +56,6 @@ const Courses: React.FC = () => {
     title: '',
     description: '',
     category: 'General',
-    isActive: true,
     isPublished: true,
   });
   const [creating, setCreating] = useState(false);
@@ -117,7 +116,6 @@ const Courses: React.FC = () => {
       title: '',
       description: '',
       category: 'General',
-      isActive: true,
       isPublished: true,
     });
     setIdValidationWarning(null);
@@ -375,15 +373,15 @@ const Courses: React.FC = () => {
 
                       {isAdmin && (
                         <Chip
-                          label={course.isActive ? 'Active' : 'Archived'}
+                          label={course.isPublished ? 'Published' : 'Draft'}
                           size="small"
                           sx={{
                             height: 20,
                             fontSize: '0.6875rem',
                             fontWeight: 700,
-                            backgroundColor: course.isActive ? '#ECFDF5' : '#F1F5F9',
-                            color: course.isActive ? '#065F46' : '#64748B',
-                            border: course.isActive ? '1px solid #A7F3D0' : '1px solid #E2E8F0',
+                            backgroundColor: course.isPublished ? '#ECFDF5' : '#F1F5F9',
+                            color: course.isPublished ? '#065F46' : '#64748B',
+                            border: course.isPublished ? '1px solid #A7F3D0' : '1px solid #E2E8F0',
                           }}
                         />
                       )}

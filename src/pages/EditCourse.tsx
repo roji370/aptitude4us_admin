@@ -40,7 +40,6 @@ const EditCourse: React.FC = () => {
     title: '',
     description: '',
     category: 'General',
-    isActive: true,
     isPublished: true
   });
 
@@ -66,7 +65,6 @@ const EditCourse: React.FC = () => {
           title: courseData.title,
           description: courseData.description,
           category: courseData.category,
-          isActive: courseData.isActive,
           isPublished: courseData.isPublished
         });
         
@@ -130,7 +128,7 @@ const EditCourse: React.FC = () => {
         title: formData.title,
         description: formData.description,
         category: formData.category,
-        isActive: formData.isActive
+        isPublished: formData.isPublished
       });
       
 
@@ -242,20 +240,6 @@ const EditCourse: React.FC = () => {
                   ))}
                 </Select>
               </FormControl>
-            </Grid>
-            
-            <Grid size={{ xs: 12, sm: 6 }}>
-              <FormControlLabel
-                control={
-                  <Switch
-                    checked={formData.isActive}
-                    onChange={handleSwitchChange}
-                    name="isActive"
-                    color="primary"
-                  />
-                }
-                label="Active Course"
-              />
             </Grid>
             
             <Grid size={{ xs: 12, sm: 6 }}>
