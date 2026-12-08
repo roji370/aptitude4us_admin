@@ -16,11 +16,9 @@ import {
   Avatar,
   Menu,
   MenuItem,
-  Tooltip,
   Dialog,
   DialogContent,
   CircularProgress,
-  InputBase,
   Chip,
   Badge,
   useMediaQuery,
@@ -39,11 +37,8 @@ import {
   ExitToApp as LogoutIcon,
   ChevronLeft as ChevronLeftIcon,
   Person as PersonIcon,
-  Search as SearchIcon,
-  Help as HelpIcon,
   KeyboardArrowDown as ChevronDownIcon,
   AdminPanelSettings as AdminIcon,
-  OpenInNew as ArrowOutwardIcon,
   School as SchoolIcon,
 } from '@mui/icons-material';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
@@ -66,49 +61,6 @@ const StyledAppBar = styled(AppBar)(({ theme }) => ({
     easing: theme.transitions.easing.sharp,
     duration: theme.transitions.duration.leavingScreen,
   }),
-}));
-
-const SearchWrapper = styled('div')(({ theme }) => ({
-  position: 'relative',
-  borderRadius: 14,
-  backgroundColor: '#F1F5F9',
-  border: '1px solid #E2E8F0',
-  '&:hover': {
-    backgroundColor: '#E2E8F0',
-  },
-  marginRight: theme.spacing(2),
-  marginLeft: 0,
-  width: '100%',
-  maxWidth: 320,
-  display: 'flex',
-  alignItems: 'center',
-  transition: 'all 0.2s ease-in-out',
-  [theme.breakpoints.down('md')]: {
-    display: 'none',
-  },
-}));
-
-const SearchIconWrapper = styled('div')(({ theme }) => ({
-  padding: theme.spacing(0, 1.5),
-  height: '100%',
-  position: 'absolute',
-  pointerEvents: 'none',
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  color: '#94A3B8',
-}));
-
-const StyledInputBase = styled(InputBase)(({ theme }) => ({
-  color: '#151C27',
-  width: '100%',
-  fontSize: '0.84375rem',
-  fontFamily: '"Inter", sans-serif',
-  '& .MuiInputBase-input': {
-    padding: theme.spacing(1, 1, 1, 0),
-    paddingLeft: `calc(1em + ${theme.spacing(3)})`,
-    width: '100%',
-  },
 }));
 
 // Navigation items definition
@@ -413,52 +365,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
             })}
         </List>
       </Box>
-
-      {/* Bottom System Engine Card */}
-      <Box sx={{ p: 2, m: 1.5, borderRadius: 3, backgroundColor: 'rgba(255, 255, 255, 0.05)', border: '1px solid rgba(255, 255, 255, 0.10)' }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 0.5 }}>
-          <Typography variant="caption" sx={{ color: 'rgba(255, 255, 255, 0.75)', fontWeight: 500 }}>
-            System Engine
-          </Typography>
-          <Chip
-            label="v2.4.0"
-            size="small"
-            sx={{
-              height: 18,
-              fontSize: '0.625rem',
-              fontWeight: 700,
-              backgroundColor: 'rgba(255, 255, 255, 0.12)',
-              color: '#A7FF83',
-              borderRadius: 1,
-            }}
-          />
-        </Box>
-        <Typography variant="caption" sx={{ display: 'block', color: 'rgba(255, 255, 255, 0.55)', fontSize: '0.6875rem' }}>
-          RCSI Exam Portal • Production
-        </Typography>
-        <Divider sx={{ my: 1, borderColor: 'rgba(255, 255, 255, 0.1)' }} />
-        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <Box
-            component="a"
-            href="https://rcsi.com"
-            target="_blank"
-            rel="noopener noreferrer"
-            sx={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 0.75,
-              color: 'rgba(255, 255, 255, 0.85)',
-              fontSize: '0.6875rem',
-              fontWeight: 600,
-              '&:hover': { color: '#A7FF83' },
-            }}
-          >
-            <HelpIcon sx={{ fontSize: 14 }} />
-            Support Center
-          </Box>
-          <ArrowOutwardIcon sx={{ fontSize: 13, color: 'rgba(255, 255, 255, 0.65)' }} />
-        </Box>
-      </Box>
     </Box>
   );
 
@@ -531,38 +437,10 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
             </Box>
           </Box>
 
-          {/* Right: Quick Search, Notifications, Help & Profile Pill */}
+          {/* Right: Notifications & Profile Pill */}
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
-            {/* Quick Search */}
-            <SearchWrapper>
-              <SearchIconWrapper>
-                <SearchIcon sx={{ fontSize: 18 }} />
-              </SearchIconWrapper>
-              <StyledInputBase
-                placeholder="Quick search candidates, courses, flags..."
-                inputProps={{ 'aria-label': 'search' }}
-              />
-            </SearchWrapper>
-
             {/* Notification Center */}
             <SubscriptionNotificationCenter />
-
-            {/* Help Button */}
-            <Tooltip title="Help & Guides">
-              <IconButton
-                sx={{
-                  width: 36,
-                  height: 36,
-                  borderRadius: 2,
-                  backgroundColor: '#F8FAFC',
-                  border: '1px solid #E2E8F0',
-                  color: '#64748B',
-                  '&:hover': { color: '#071A52', backgroundColor: '#F1F5F9' },
-                }}
-              >
-                <HelpIcon sx={{ fontSize: 19 }} />
-              </IconButton>
-            </Tooltip>
 
             {/* Divider */}
             <Divider orientation="vertical" flexItem sx={{ height: 24, my: 'auto', mx: 0.5, borderColor: '#E2E8F0' }} />
