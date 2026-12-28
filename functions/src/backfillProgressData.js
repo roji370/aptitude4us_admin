@@ -22,7 +22,7 @@
 
 const admin = require("firebase-admin");
 
-admin.initializeApp({ projectId: "apt4us-afb04" });
+admin.initializeApp({ projectId: "apt4us-d93c0" });
 const db = admin.firestore();
 
 // Required AFTER initializeApp (progress.js calls admin.firestore() on load).

@@ -5,8 +5,9 @@
       "http://localhost:5174",
       "http://localhost:5173",
       "http://localhost:3000",
-      "https://apt4us-afb04.web.app",
-      "https://apt4us-afb04.firebaseapp.com"
+      "https://apt4us-d93c0.web.app",
+      "https://apt4us-d93c0.firebaseapp.com",
+      "https://apt4us.netlify.app"
     ],
     "method": ["GET", "HEAD", "OPTIONS"],
     "maxAgeSeconds": 3600,

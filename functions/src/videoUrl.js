@@ -14,18 +14,18 @@ const storage = new Storage();
  * IAM prerequisites (run once after first deploy):
  *
  *   1. Enable the IAM Credentials API:
- *      gcloud services enable iamcredentials.googleapis.com --project=apt4us-afb04
+ *      gcloud services enable iamcredentials.googleapis.com --project=apt4us-d93c0
  *
  *   2. Identify the service account used by this function:
  *      gcloud functions describe getVideoUrl --gen2 --region us-central1 \
- *        --project=apt4us-afb04 --format='value(serviceConfig.serviceAccountEmail)'
+ *        --project=apt4us-d93c0 --format='value(serviceConfig.serviceAccountEmail)'
  *
  *   3. Grant Token Creator on the SA itself (not project-wide):
  *      SA="THE-SA-EMAIL-FROM-STEP-2"
  *      gcloud iam service-accounts add-iam-policy-binding "$SA" \
  *        --member="serviceAccount:$SA" \
  *        --role="roles/iam.serviceAccountTokenCreator" \
- *        --project=apt4us-afb04
+ *        --project=apt4us-d93c0
  *
  * Firestore composite index required for subscription query (step 5):
  *   Collection: subscriptions
