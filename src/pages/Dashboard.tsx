@@ -995,7 +995,7 @@ const Dashboard: React.FC = () => {
                     </Box>
 
                     <Chip
-                      label="Active"
+                      label="Published"
                       size="small"
                       sx={{
                         height: 20,
@@ -1028,7 +1028,7 @@ const Dashboard: React.FC = () => {
           >
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, color: '#64748B', fontSize: '0.71875rem' }}>
               <ShieldIcon sx={{ fontSize: 15, color: '#006B5F' }} />
-              <span>RCSI Proctor Guard Active • LMS Engine v2.4.0</span>
+              <span>Proctor Guard Active</span>
             </Box>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, color: '#006B5F', fontSize: '0.71875rem', fontWeight: 700 }}>
               <Box sx={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: '#10B981' }} />
