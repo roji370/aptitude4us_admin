@@ -4,7 +4,7 @@ const admin = require('firebase-admin');
 
 // Initialize with default credentials (uses GOOGLE_APPLICATION_CREDENTIALS or gcloud auth)
 const app = admin.initializeApp({
-  projectId: 'apt4us-afb04'
+  projectId: 'apt4us-d93c0'
 });
 
 async function fixAdminClaims() {

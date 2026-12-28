@@ -25,7 +25,7 @@ const admin = require("firebase-admin");
 // Then run:
 //   GOOGLE_APPLICATION_CREDENTIALS=/path/to/key.json node src/backfillAdminClaims.js
 admin.initializeApp({
-  projectId: "apt4us-afb04",
+  projectId: "apt4us-d93c0",
 });
 
 const db = admin.firestore();

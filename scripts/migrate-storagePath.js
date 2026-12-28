@@ -11,7 +11,7 @@
  * Before running with --commit:
  *   1. Create a Firestore backup:
  *      gcloud firestore export gs://YOUR_BUCKET/backups/pre-storagePath-migration \
- *        --project=apt4us-afb04
+ *        --project=apt4us-d93c0
  *   2. Review the --dry-run output carefully
  */
 
@@ -75,7 +75,7 @@ async function main() {
         '⚠️  This script modifies all module documents.\n' +
         'Before continuing, ensure you have a Firestore export:\n' +
         '  gcloud firestore export gs://YOUR_BUCKET/backups/pre-storagePath-migration \\\n' +
-        '    --project=apt4us-afb04\n\n' +
+        '    --project=apt4us-d93c0\n\n' +
         `Confirm you are writing to project "${projectId}". Type 'yes' to continue: `,
         resolve
       );
