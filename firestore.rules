@@ -22,6 +22,7 @@ service cloud.firestore {
       // Allow-list: students may only touch these safe profile fields.
       // Everything else (role, assignedCourseIds, examReadiness,
       // currentStreak, totalCoursesCompleted) is server-managed.
+      allow update: if isAdmin() || request.auth.token.role == 'admin';
       allow update: if isAuthenticated() && request.auth.uid == userId
         && request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(['displayName', 'photoURL', 'photoUrl', 'timezone', 'fcmToken', 'lastLoginAt',
@@ -261,11 +262,18 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
     
-    // Login events collection
+    // Login events collection (Flutter student app)
     match /login_events/{eventId} {
       allow create: if isAuthenticated();
       allow read: if isAdmin();
       allow read: if request.auth.token.role == 'admin';
+      allow update, delete: if false;
+    }
+
+    // Login logs collection (Admin portal)
+    match /login_logs/{logId} {
+      allow create: if isAuthenticated();
+      allow read: if isAdmin() || request.auth.token.role == 'admin';
       allow update, delete: if false;
     }
     
@@ -294,6 +302,13 @@ service cloud.firestore {
       allow write: if false; // Cloud Functions use Admin SDK, bypasses rules
     }
     
+    // DRM / piracy screenshot violations (admin Piracy Tracking page)
+    // Accept either the custom claim or the users/{uid}.role field so admins
+    // without a refreshed token claim can still use the dashboard.
+    match /screenshotViolations/{violationId} {
+      allow read, write: if request.auth.token.role == 'admin' || isAdmin();
+    }
+
     // Allow access to any remaining collections for admins
     // Uses custom claim instead of isAdmin() get() to avoid per-request Firestore read.
     // DEPLOY PREREQUISITE: Run backfillAdminClaims.js first and have admins re-login.

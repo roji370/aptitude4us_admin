@@ -64,7 +64,13 @@ service firebase.storage {
     // User profile pictures
     match /users/{userId}/profile/{filename} {
       allow read: if isAuthenticated();
-      allow write: if isAdmin() || request.auth.uid == userId;
+      allow write: if isAuthenticated() && (isAdmin() || request.auth.uid == userId);
+    }
+
+    // Voice messages
+    match /voice_messages/{userId}/{filename} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated() && (isAdmin() || request.auth.uid == userId);
     }
     
     // Chat attachments - users can upload their own attachments (matches student app implementation)
