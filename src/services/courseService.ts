@@ -480,6 +480,32 @@ export const deleteModule = async (id: string): Promise<void> => {
 
 // Content functions
 
+const normalizeContentItemForFirestore = (item: ContentItem, index: number): Record<string, unknown> => {
+  const normalized: Record<string, unknown> = {
+    id: item.id,
+    title: item.title,
+    description: item.description || '',
+    type: item.type,
+    order: item.order ?? index,
+    isPublished: item.isPublished ?? true,
+    isOneTimeView: item.isOneTimeView ?? false,
+    createdAt: item.createdAt instanceof Date ? Timestamp.fromDate(item.createdAt) : item.createdAt
+  };
+  if (item.url !== undefined) normalized.url = item.url;
+  if (item.storagePath !== undefined) normalized.storagePath = item.storagePath;
+  if (item.text !== undefined) normalized.text = item.text;
+  return normalized;
+};
+
+const normalizeModuleContentForFirestore = (content: Module['content']) => ({
+  videos: (Array.isArray(content?.videos) ? content.videos : []).map(normalizeContentItemForFirestore),
+  notes: (Array.isArray(content?.notes) ? content.notes : []).map(normalizeContentItemForFirestore),
+  pdfs: (Array.isArray(content?.pdfs) ? content.pdfs : []).map(normalizeContentItemForFirestore),
+  images: (Array.isArray(content?.images) ? content.images : []).map(normalizeContentItemForFirestore),
+  audios: (Array.isArray(content?.audios) ? content.audios : []).map(normalizeContentItemForFirestore),
+  links: (Array.isArray(content?.links) ? content.links : []).map(normalizeContentItemForFirestore)
+});
+
 // Create text-based note
 export const createTextNote = async (moduleId: string, title: string, text: string, isOneTimeView = false): Promise<ContentItem> => {
   try {
@@ -521,33 +547,7 @@ export const createTextNote = async (moduleId: string, title: string, text: stri
     // Add the new note
     content.notes = [...content.notes, contentItem];
 
-    // Convert any non-serializable objects in the content item
-    // Only include fields that are not undefined to avoid Firestore errors
-    // Helper: normalize a single ContentItem for Firestore (preserves all fields)
-    const normalizeItem = (item: ContentItem, index: number): any => {
-      const normalized: any = {
-        id: item.id,
-        title: item.title,
-        description: item.description || '',
-        type: item.type,
-        order: item.order ?? index,
-        isPublished: item.isPublished ?? true,
-        isOneTimeView: item.isOneTimeView ?? false,
-        createdAt: item.createdAt instanceof Date ? Timestamp.fromDate(item.createdAt) : item.createdAt
-      };
-      if (item.url !== undefined) normalized.url = item.url;
-      if (item.storagePath !== undefined) normalized.storagePath = item.storagePath;
-      if (item.text !== undefined) normalized.text = item.text;
-      return normalized;
-    };
-
-    const normalizedContent = {
-      videos: content.videos.map(normalizeItem),
-      notes: content.notes.map(normalizeItem),
-      pdfs: content.pdfs.map(normalizeItem),
-      images: content.images.map(normalizeItem),
-      audios: content.audios.map(normalizeItem)
-    };
+    const normalizedContent = normalizeModuleContentForFirestore(content);
 
     // Update the module document
     console.log(`Updating module ${moduleId} with normalized content:`, normalizedContent);
@@ -635,33 +635,7 @@ export const uploadContent = async (courseId: string, moduleId: string, file: Fi
     // Add the new content item to the appropriate array
     content[contentTypeKey] = [...content[contentTypeKey], contentItem];
 
-    // Convert any non-serializable objects in the content item
-    // Only include fields that are not undefined to avoid Firestore errors
-    // Helper: normalize a single ContentItem for Firestore (preserves all fields)
-    const normalizeItem = (item: ContentItem, index: number): any => {
-      const normalized: any = {
-        id: item.id,
-        title: item.title,
-        description: item.description || '',
-        type: item.type,
-        order: item.order ?? index,
-        isPublished: item.isPublished ?? true,
-        isOneTimeView: item.isOneTimeView ?? false,
-        createdAt: item.createdAt instanceof Date ? Timestamp.fromDate(item.createdAt) : item.createdAt
-      };
-      if (item.url !== undefined) normalized.url = item.url;
-      if (item.storagePath !== undefined) normalized.storagePath = item.storagePath;
-      if (item.text !== undefined) normalized.text = item.text;
-      return normalized;
-    };
-
-    const normalizedContent = {
-      videos: content.videos.map(normalizeItem),
-      notes: content.notes.map(normalizeItem),
-      pdfs: content.pdfs.map(normalizeItem),
-      images: content.images.map(normalizeItem),
-      audios: content.audios.map(normalizeItem)
-    };
+    const normalizedContent = normalizeModuleContentForFirestore(content);
 
     // Update the module document directly without the converter
     const moduleDocRef = doc(db, 'modules', moduleId);
@@ -1408,34 +1382,7 @@ export const uploadContentWithProgress = async (
             // Add the new content item to the appropriate array
             content[contentTypeKey] = [...content[contentTypeKey], contentItem];
 
-            // Convert any non-serializable objects in the content item
-            // Only include fields that are not undefined to avoid Firestore errors
-            // Helper: normalize a single ContentItem for Firestore (preserves all fields)
-            const normalizeItem = (item: ContentItem, index: number): any => {
-              const normalized: any = {
-                id: item.id,
-                title: item.title,
-                description: item.description || '',
-                type: item.type,
-                order: item.order ?? index,
-                isPublished: item.isPublished ?? true,
-                isOneTimeView: item.isOneTimeView ?? false,
-                createdAt: item.createdAt instanceof Date ? Timestamp.fromDate(item.createdAt) : item.createdAt
-              };
-              if (item.url !== undefined) normalized.url = item.url;
-              if (item.text !== undefined) normalized.text = item.text;
-              if (item.storagePath !== undefined) normalized.storagePath = item.storagePath;
-              return normalized;
-            };
-
-            const normalizedContent = {
-              videos: content.videos.map(normalizeItem),
-              notes: content.notes.map(normalizeItem),
-              pdfs: content.pdfs.map(normalizeItem),
-              images: content.images.map(normalizeItem),
-              audios: content.audios.map(normalizeItem),
-              links: content.links.map(normalizeItem)
-            };
+            const normalizedContent = normalizeModuleContentForFirestore(content);
 
             // Update the module document
             const moduleDocRef = doc(db, 'modules', moduleId);
