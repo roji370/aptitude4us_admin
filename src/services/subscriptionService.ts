@@ -206,6 +206,44 @@ export const getUserSubscriptions = async (userId: string): Promise<Subscription
   }
 };
 
+export const formatSubscriptionPeriod = (
+  duration: number,
+  isDurationInDays: boolean = false
+): string => {
+  if (isDurationInDays) {
+    return `${duration} Day${duration === 1 ? '' : 's'}`;
+  }
+  if (duration >= 12 && duration % 12 === 0) {
+    const years = duration / 12;
+    return `${years} Year${years === 1 ? '' : 's'}`;
+  }
+  return `${duration} Month${duration === 1 ? '' : 's'}`;
+};
+
+const syncUserOnSubscriptionChange = async (
+  userId: string,
+  subscriptionPeriod: string
+): Promise<void> => {
+  try {
+    const userRef = doc(db, 'users', userId);
+    const userUpdates: Record<string, unknown> = {
+      subscriptionPeriod,
+      updatedAt: serverTimestamp(),
+    };
+    const pendingRef = doc(db, 'pendingDeletions', userId);
+    const pendingSnap = await getDoc(pendingRef);
+    if (pendingSnap.exists()) {
+      await deleteDoc(pendingRef);
+      console.log(`Cancelled pending data deletion for re-subscribing user ${userId}`);
+      userUpdates.lastDeletionCancelledAt = null;
+      userUpdates.deletionCancelledBy = null;
+    }
+    await updateDoc(userRef, userUpdates);
+  } catch (pendingError) {
+    console.warn(`Failed to sync user subscription period / cancel pending deletion for ${userId} (non-fatal):`, pendingError);
+  }
+};
+
 // Create a subscription
 export const createSubscription = async (
   userId: string,
@@ -227,11 +265,13 @@ export const createSubscription = async (
     }
 
     const effectiveEndDate = computeEffectiveEndDate(endDate, examDate ?? null);
+    const subscriptionPeriod = formatSubscriptionPeriod(duration, isDurationInDays);
 
     const subscriptionData: any = {
       userId: userId || '',
       planId: planId || '',
       planName: planName || 'Basic Subscription',
+      subscriptionPeriod,
       startDate: Timestamp.fromDate(startDate),
       endDate: Timestamp.fromDate(endDate),
       effectiveEndDate: Timestamp.fromDate(effectiveEndDate),
@@ -254,23 +294,7 @@ export const createSubscription = async (
     const subscriptionsRef = collection(db, 'subscriptions');
     const docRef = await addDoc(subscriptionsRef, subscriptionData);
 
-    // Cancel any pending data deletion for this user (they re-subscribed)
-    try {
-      const pendingRef = doc(db, 'pendingDeletions', userId);
-      const pendingSnap = await getDoc(pendingRef);
-      if (pendingSnap.exists()) {
-        await deleteDoc(pendingRef);
-        console.log(`Cancelled pending data deletion for re-subscribing user ${userId}`);
-      }
-      // Clear cancellation timestamp so future lapses can be tracked fresh
-      const userRef = doc(db, 'users', userId);
-      await updateDoc(userRef, {
-        lastDeletionCancelledAt: null,
-        deletionCancelledBy: null,
-      });
-    } catch (pendingError) {
-      console.warn(`Failed to check/cancel pending deletion for ${userId} (non-fatal):`, pendingError);
-    }
+    await syncUserOnSubscriptionChange(userId, subscriptionPeriod);
     
     return {
       id: docRef.id,
@@ -362,10 +386,13 @@ export const renewSubscription = async (
       newEndDate.setMonth(newEndDate.getMonth() + duration);
     }
 
+    const subscriptionPeriod = formatSubscriptionPeriod(duration, isInDays);
+
     await updateDoc(doc(db, 'subscriptions', id), {
       endDate: Timestamp.fromDate(newEndDate),
       // Exam date is cleared on renewal, so effectiveEndDate == newEndDate.
       effectiveEndDate: Timestamp.fromDate(newEndDate),
+      subscriptionPeriod,
       status: 'active',
       examDate: null, // Clear exam date on renewal since it's a new period
       cancelledAt: null, // Clear cancellation timestamp on renewal
@@ -374,24 +401,9 @@ export const renewSubscription = async (
       updatedAt: serverTimestamp()
     });
 
-    // Cancel any pending data deletion for this user (they re-subscribed)
+    // Sync subscription period to the user document and cancel any pending data deletion
     if (subscription?.userId) {
-      try {
-        const pendingRef = doc(db, 'pendingDeletions', subscription.userId);
-        const pendingSnap = await getDoc(pendingRef);
-        if (pendingSnap.exists()) {
-          await deleteDoc(pendingRef);
-          console.log(`Cancelled pending data deletion for re-subscribing user ${subscription.userId}`);
-        }
-        // Clear cancellation timestamp so future lapses can be tracked fresh
-        const userRef = doc(db, 'users', subscription.userId);
-        await updateDoc(userRef, {
-          lastDeletionCancelledAt: null,
-          deletionCancelledBy: null,
-        });
-      } catch (pendingError) {
-        console.warn(`Failed to cancel pending deletion on renewal (non-fatal):`, pendingError);
-      }
+      await syncUserOnSubscriptionChange(subscription.userId, subscriptionPeriod);
     }
   } catch (error) {
     console.error('Error renewing subscription:', error);
