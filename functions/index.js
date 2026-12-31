@@ -75,7 +75,6 @@ exports.sendCommunityNotification = notifications.sendCommunityNotification;
 exports.sendPastQuestionsNotification = notifications.sendPastQuestionsNotification;
 exports.sendPushNotification = notifications.sendPushNotification;
 exports.markNotificationRead = notifications.markNotificationRead;
-exports.sendCourseAssignmentNotification = notifications.sendCourseAssignmentNotification;
 exports.cleanupInvalidTokens = notifications.cleanupInvalidTokens;
 
 // Add CORS-enabled topic subscription endpoints
@@ -451,7 +450,7 @@ exports.triggerCourseAssignmentNotification = onCall({
 
   // Authentication check
   if (!auth) {
-    throw new Error("Unauthorized. User must be authenticated.");
+    throw new HttpsError("unauthenticated", "Unauthorized. User must be authenticated.");
   }
 
   // Check if user is an admin
@@ -459,20 +458,20 @@ exports.triggerCourseAssignmentNotification = onCall({
   const callerData = await admin.firestore().collection('users').doc(callerUid).get();
 
   if (!callerData.exists || callerData.data().role !== 'admin') {
-    throw new Error("Permission denied. Only administrators can trigger course assignment notifications.");
+    throw new HttpsError("permission-denied", "Permission denied. Only administrators can trigger course assignment notifications.");
   }
 
   const { courseId, userIds, newAssignments } = data;
 
   if (!courseId || !Array.isArray(userIds) || userIds.length === 0) {
-    throw new Error("Course ID and user IDs array are required.");
+    throw new HttpsError("invalid-argument", "Course ID and user IDs array are required.");
   }
 
   try {
     // Get course data
     const courseDoc = await admin.firestore().collection('courses').doc(courseId).get();
     if (!courseDoc.exists) {
-      throw new Error("Course not found.");
+      throw new HttpsError("not-found", "Course not found.");
     }
 
     const courseData = {
@@ -518,8 +517,11 @@ exports.triggerCourseAssignmentNotification = onCall({
     };
 
   } catch (error) {
+    if (error instanceof HttpsError) {
+      throw error;
+    }
     logger.error('Error triggering course assignment notification:', error);
-    throw new Error(`Failed to send notifications: ${error.message}`);
+    throw new HttpsError("internal", `Failed to send notifications: ${error.message}`);
   }
 });
 
@@ -643,7 +645,7 @@ exports.deleteUser = onCall({
  */
 exports.triggerConsolidatedCourseAssignmentNotification = onCall(
   {
-    cors: ["http://localhost:5173", "http://localhost:5174", "https://apt4us-afb04.web.app"], // TODO: Add Netlify/production URL when ready
+    cors: true,
     enforceAppCheck: false, // Set to true in production
     cpu: 0.5,
     memory: "256MiB"
@@ -653,7 +655,7 @@ exports.triggerConsolidatedCourseAssignmentNotification = onCall(
 
     // Check authentication
     if (!request.auth) {
-      throw new Error("Authentication required.");
+      throw new HttpsError("unauthenticated", "Authentication required.");
     }
 
     // Check if user is admin
@@ -661,21 +663,21 @@ exports.triggerConsolidatedCourseAssignmentNotification = onCall(
     const callerData = await admin.firestore().collection('users').doc(callerUid).get();
 
     if (!callerData.exists || callerData.data().role !== 'admin') {
-      throw new Error("Admin privileges required.");
+      throw new HttpsError("permission-denied", "Admin privileges required.");
     }
 
     try {
       // Validate input
       if (!Array.isArray(courseIds) || courseIds.length === 0) {
-        throw new Error("courseIds must be a non-empty array.");
+        throw new HttpsError("invalid-argument", "courseIds must be a non-empty array.");
       }
 
       if (!Array.isArray(userIds) || userIds.length === 0) {
-        throw new Error("userIds must be a non-empty array.");
+        throw new HttpsError("invalid-argument", "userIds must be a non-empty array.");
       }
 
       if (!adminId || typeof adminId !== 'string') {
-        throw new Error("adminId must be a valid string.");
+        throw new HttpsError("invalid-argument", "adminId must be a valid string.");
       }
 
       logger.info(`Consolidated notification requested for ${courseIds.length} courses to ${userIds.length} users`);
@@ -691,7 +693,7 @@ exports.triggerConsolidatedCourseAssignmentNotification = onCall(
       for (let i = 0; i < courseDocs.length; i++) {
         const courseDoc = courseDocs[i];
         if (!courseDoc.exists) {
-          throw new Error(`Course not found: ${courseIds[i]}`);
+          throw new HttpsError("not-found", `Course not found: ${courseIds[i]}`);
         }
         courseData.push({
           id: courseIds[i],
@@ -730,8 +732,11 @@ exports.triggerConsolidatedCourseAssignmentNotification = onCall(
       };
 
     } catch (error) {
+      if (error instanceof HttpsError) {
+        throw error;
+      }
       logger.error('Error in triggerConsolidatedCourseAssignmentNotification:', error);
-      throw new Error(error.message || 'An unexpected error occurred while sending consolidated notifications.');
+      throw new HttpsError("internal", error.message || 'An unexpected error occurred while sending consolidated notifications.');
     }
   }
 );

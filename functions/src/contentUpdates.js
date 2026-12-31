@@ -3,6 +3,28 @@ const { onCall } = require("firebase-functions/v2/https");
 const admin = require("firebase-admin");
 const logger = require("firebase-functions/logger");
 
+const FIRESTORE_TRIGGER_REGION = "us-east1";
+const FCM_MULTICAST_BATCH_SIZE = 500;
+
+/**
+ * Helper: extract timestamp in ms from token doc fields.
+ * @param {Object} tokenData - Firestore token document data
+ * @return {number} Milliseconds since epoch
+ */
+function getTokenTimestampMs(tokenData) {
+  const candidate =
+    tokenData.lastUpdated ||
+    tokenData.lastUsed ||
+    tokenData.timestamp ||
+    tokenData.createdAt;
+  if (!candidate) return 0;
+  if (typeof candidate.toDate === 'function') {
+    return candidate.toDate().getTime();
+  }
+  const parsed = new Date(candidate).getTime();
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
 /**
  * Helper: send FCM push notifications to a list of student users.
  * Uses sendEachForMulticast (compatible with firebase-admin v12+).
@@ -13,7 +35,7 @@ const logger = require("firebase-functions/logger");
  * @return {Promise<void>}
  */
 async function sendFcmToUsers(userIds, title, body, data = {}) {
-  const tokens = [];
+  const platformTokensMap = new Map();
   const tokenToUserMap = {}; // Map token -> userId for debugging
 
   logger.info(`📨 sendFcmToUsers: Sending "${title}" to ${userIds.length} users`);
@@ -31,26 +53,41 @@ async function sendFcmToUsers(userIds, title, body, data = {}) {
 
     if (tokensSnapshot.empty) {
       usersWithoutTokens++;
-    } else {
-      usersWithTokens++;
+      continue;
     }
+
+    usersWithTokens++;
+    const userPlatforms = {};
 
     tokensSnapshot.docs.forEach((doc) => {
       const tokenData = doc.data();
       const token = tokenData.token || doc.id;
-      if (token) {
-        tokens.push(token);
-        tokenToUserMap[token] = {
-          userId,
-          platform: tokenData.platform || 'unknown',
-          docId: doc.id
+      if (!token) return;
+
+      const platform = tokenData.platform || 'unknown';
+      const ts = getTokenTimestampMs(tokenData);
+
+      if (!userPlatforms[platform] || ts >= userPlatforms[platform].ts) {
+        userPlatforms[platform] = {
+          token,
+          ts,
+          docId: doc.id,
         };
       }
+    });
+
+    Object.entries(userPlatforms).forEach(([platform, info]) => {
+      platformTokensMap.set(`${userId}_${platform}`, info.token);
+      tokenToUserMap[info.token] = {
+        userId,
+        platform,
+        docId: info.docId,
+      };
     });
   }
 
   // Ensure tokens are unique
-  const uniqueTokens = [...new Set(tokens)];
+  const uniqueTokens = [...new Set(platformTokensMap.values())];
 
   logger.info(`📊 Token summary: ${usersWithTokens} users with tokens, ${usersWithoutTokens} users WITHOUT tokens, ${uniqueTokens.length} unique tokens`);
 
@@ -59,77 +96,78 @@ async function sendFcmToUsers(userIds, title, body, data = {}) {
     return;
   }
 
+  const stringData = { click_action: 'FLUTTER_NOTIFICATION_CLICK' };
+  Object.entries(data || {}).forEach(([k, v]) => {
+    if (v !== undefined && v !== null) {
+      stringData[k] = String(v);
+    }
+  });
 
   try {
-    const collapseId = `${data.type || 'update'}_${Date.now()}`;
-    const message = {
-      notification: { title, body },
-      data: { ...data, click_action: 'FLUTTER_NOTIFICATION_CLICK' },
-      android: {
-        priority: "high",
-        ttl: 86400000,
-        notification: {
-          channel_id: "general_channel"
-        }
-      },
-      apns: {
-        headers: {
-          "apns-priority": "10",
-          "apns-collapse-id": collapseId
-        },
-        payload: {
-          aps: {
-            badge: 1,
-            sound: "default"
+    const collapseId = `${stringData.type || 'update'}_${Date.now()}`;
+    const tokensToDeactivate = [];
+
+    for (let i = 0; i < uniqueTokens.length; i += FCM_MULTICAST_BATCH_SIZE) {
+      const tokenBatch = uniqueTokens.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
+      const message = {
+        notification: { title, body },
+        data: stringData,
+        android: {
+          priority: "high",
+          ttl: 86400000,
+          notification: {
+            channel_id: "general_channel"
           }
-        }
-      },
-      tokens: uniqueTokens,
-    };
+        },
+        apns: {
+          headers: {
+            "apns-priority": "10",
+            "apns-collapse-id": collapseId
+          },
+          payload: {
+            aps: {
+              badge: 1,
+              sound: "default"
+            }
+          }
+        },
+        tokens: tokenBatch,
+      };
 
-    const response = await admin.messaging().sendEachForMulticast(message);
-    logger.info(`📱 FCM: ${response.successCount}/${uniqueTokens.length} sent`);
-    
-    // Log per-token results with user context
-    response.responses.forEach((resp, idx) => {
-      const token = uniqueTokens[idx];
-      const userInfo = tokenToUserMap[token] || {};
-      if (resp.success) {
-        logger.info(`  ✅ Delivered to user ${userInfo.userId || 'unknown'} (${userInfo.platform || 'unknown'}) token:${token.substring(0, 15)}...`);
-      } else {
-        logger.error(`  ❌ FAILED for user ${userInfo.userId || 'unknown'} (${userInfo.platform || 'unknown'}) token:${token.substring(0, 15)}... error: ${resp.error?.message} [${resp.error?.code}]`);
-      }
-    });
+      const response = await admin.messaging().sendEachForMulticast(message);
+      logger.info(`📱 FCM batch ${Math.floor(i / FCM_MULTICAST_BATCH_SIZE) + 1}: ${response.successCount}/${tokenBatch.length} sent`);
 
-    // Clean up invalid tokens immediately
-    if (response.failureCount > 0) {
-      const tokensToDeactivate = [];
+      // Log per-token results with user context
       response.responses.forEach((resp, idx) => {
-        if (!resp.success) {
+        const token = tokenBatch[idx];
+        const userInfo = tokenToUserMap[token] || {};
+        if (resp.success) {
+          logger.info(`  ✅ Delivered to user ${userInfo.userId || 'unknown'} (${userInfo.platform || 'unknown'}) token:${token.substring(0, 15)}...`);
+        } else {
+          logger.error(`  ❌ FAILED for user ${userInfo.userId || 'unknown'} (${userInfo.platform || 'unknown'}) token:${token.substring(0, 15)}... error: ${resp.error?.message} [${resp.error?.code}]`);
           const errorCode = resp.error?.code;
-          // Deactivate tokens that are no longer registered
           if (errorCode === 'messaging/registration-token-not-registered' ||
               errorCode === 'messaging/invalid-registration-token') {
-            tokensToDeactivate.push(uniqueTokens[idx]);
+            tokensToDeactivate.push(token);
           }
         }
       });
+    }
 
-      // Mark stale tokens as inactive in Firestore
-      // Query by token field since user_tokens uses auto-generated doc IDs
-      for (const staleToken of tokensToDeactivate) {
-        try {
-          const tokenQuery = await admin.firestore()
-            .collection('user_tokens')
-            .where('token', '==', staleToken)
-            .get();
-          for (const doc of tokenQuery.docs) {
-            await doc.ref.update({ isActive: false, deactivatedAt: admin.firestore.FieldValue.serverTimestamp() });
-            logger.info(`🧹 Deactivated stale token: ${staleToken.substring(0, 10)}...`);
-          }
-        } catch (cleanupError) {
-          logger.warn(`Could not deactivate token ${staleToken.substring(0, 10)}...:`, cleanupError.message);
+    // Mark stale tokens as inactive in Firestore
+    // Query by token field since user_tokens uses auto-generated doc IDs
+    for (const staleToken of tokensToDeactivate) {
+      try {
+        const tokenQuery = await admin.firestore()
+          .collection('user_tokens')
+          .where('token', '==', staleToken)
+          .get();
+        for (const doc of tokenQuery.docs) {
+          await doc.ref.update({ isActive: false, deactivatedAt: admin.firestore.FieldValue.serverTimestamp() });
+          logger.info(`🧹 Deactivated stale token: ${staleToken.substring(0, 10)}...`);
         }
+      } catch (cleanupError) {
+        logger.warn(`Could not deactivate token ${staleToken.substring(0, 10)}...:`, cleanupError.message);
       }
     }
   } catch (error) {
@@ -142,6 +180,7 @@ async function sendFcmToUsers(userIds, title, body, data = {}) {
  */
 exports.notifyCourseUpdate = onDocumentWritten({
   document: "courses/{courseId}",
+  region: FIRESTORE_TRIGGER_REGION,
   cpu: 0.5,
   memory: "256MiB"
 }, async (event) => {
@@ -169,11 +208,21 @@ exports.notifyCourseUpdate = onDocumentWritten({
     // Whether to send an immediate push notification
     let sendNotification = false;
 
+    const wasPublished = beforeData.isPublished !== undefined ? beforeData.isPublished : beforeData.published;
+    const isNowPublished = afterData.isPublished !== undefined ? afterData.isPublished : afterData.published;
+
     // Course unpublished
-    if (beforeData.published && !afterData.published) {
+    if (wasPublished && !isNowPublished) {
       updateType = 'course_unpublished';
       updateMessage = '⚠️ Course is no longer available';
       icon = '🔴';
+      sendNotification = true;
+    }
+    // Course published
+    else if (wasPublished === false && isNowPublished === true) {
+      updateType = 'course_published';
+      updateMessage = `"${afterData.title}" is now available`;
+      icon = '✅';
       sendNotification = true;
     }
     // Course deleted
@@ -198,7 +247,7 @@ exports.notifyCourseUpdate = onDocumentWritten({
       sendNotification = true;
     }
     // Thumbnail changed
-    else if (beforeData.thumbnail !== afterData.thumbnail) {
+    else if (beforeData.thumbnail !== afterData.thumbnail || beforeData.thumbnailUrl !== afterData.thumbnailUrl) {
       updateType = 'course_thumbnail';
       updateMessage = 'Course image updated';
       icon = '🖼️';
@@ -210,6 +259,11 @@ exports.notifyCourseUpdate = onDocumentWritten({
       updateMessage = `Moved to ${afterData.category} category`;
       icon = '📁';
       sendNotification = false;
+    }
+    // Admin pin/unpin only — do not notify students
+    else if (beforeData.isPinned !== afterData.isPinned) {
+      logger.info(`Course ${courseId} pin status toggled, skipping notification`);
+      return null;
     }
     // Modules updated
     else {
@@ -301,6 +355,7 @@ exports.notifyCourseUpdate = onDocumentWritten({
  */
 exports.notifyModuleUpdate = onDocumentWritten({
   document: "modules/{moduleId}",
+  region: FIRESTORE_TRIGGER_REGION,
   cpu: 0.5,
   memory: "256MiB"
 }, async (event) => {
@@ -442,6 +497,7 @@ exports.notifyModuleUpdate = onDocumentWritten({
  */
 exports.notifyContentUpdate = onDocumentWritten({
   document: "modules/{moduleId}",
+  region: FIRESTORE_TRIGGER_REGION,
   cpu: 0.5,
   memory: "256MiB"
 }, async (event) => {
@@ -639,6 +695,7 @@ exports.notifyContentUpdate = onDocumentWritten({
  */
 exports.notifyContentItemUpdate = onDocumentWritten({
   document: "modules/{moduleId}",
+  region: FIRESTORE_TRIGGER_REGION,
   cpu: 0.5,
   memory: "256MiB"
 }, async (event) => {

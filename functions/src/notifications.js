@@ -1,15 +1,290 @@
 const { onDocumentCreated } = require("firebase-functions/v2/firestore");
-const { onCall } = require("firebase-functions/v2/https");
+const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const admin = require("firebase-admin");
-const fetch = require('node-fetch');
+
+const FIRESTORE_TRIGGER_REGION = "us-east1";
+const FCM_MULTICAST_BATCH_SIZE = 500;
+const TOKEN_QUERY_CONCURRENCY = 25;
+const INVALID_TOKEN_ERROR_CODES = new Set([
+  "messaging/invalid-registration-token",
+  "messaging/registration-token-not-registered",
+]);
+
+/**
+ * Checks whether an FCM send error indicates a permanently invalid/unregistered token.
+ * @param {Error|Object} err - Error returned by Firebase Admin Messaging
+ * @return {boolean} True if token should be deactivated or removed
+ */
+function isInvalidTokenError(err) {
+  return Boolean(err && INVALID_TOKEN_ERROR_CODES.has(err.code));
+}
+
+/**
+ * Converts Firestore timestamps, Dates, or date-like values to epoch milliseconds.
+ * @param {*} value - Candidate timestamp value
+ * @return {number} Milliseconds since epoch, or 0 if invalid
+ */
+function toMillis(value) {
+  if (!value) return 0;
+  if (typeof value.toDate === "function") {
+    return value.toDate().getTime();
+  }
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : 0;
+  }
+  const parsed = new Date(value).getTime();
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+/**
+ * Extracts the freshest update timestamp from a user_tokens document.
+ * Checks lastUpdated and timestamp (written by web/modern clients) as well as
+ * lastUsed and createdAt (legacy/mobile schemas).
+ * @param {Object} tokenData - Firestore user_tokens document data
+ * @return {number} Milliseconds since epoch
+ */
+function getTokenTimestampMs(tokenData) {
+  return Math.max(
+    toMillis(tokenData.lastUpdated),
+    toMillis(tokenData.lastUsed),
+    toMillis(tokenData.timestamp),
+    toMillis(tokenData.createdAt)
+  );
+}
+
+/**
+ * Marks matching user_tokens documents as inactive for invalid/expired FCM tokens.
+ * Queries by token field (for auto-generated doc IDs) and also checks doc ID directly.
+ * @param {Array<string>} tokens - Invalid FCM registration tokens
+ * @return {Promise<void>}
+ */
+async function deactivateTokens(tokens) {
+  const uniqueTokens = [...new Set((tokens || []).filter(Boolean))];
+  if (uniqueTokens.length === 0) return;
+
+  const db = admin.firestore();
+  for (const token of uniqueTokens) {
+    try {
+      const snap = await db
+        .collection("user_tokens")
+        .where("token", "==", token)
+        .get();
+
+      const deactivatedPayload = {
+        isActive: false,
+        deactivatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      };
+
+      if (!snap.empty) {
+        await Promise.all(snap.docs.map((doc) => doc.ref.update(deactivatedPayload)));
+      } else {
+        const directRef = db.collection("user_tokens").doc(token);
+        const directSnap = await directRef.get();
+        if (directSnap.exists) {
+          await directRef.update(deactivatedPayload);
+        }
+      }
+      console.log(`Marked stale token inactive: ${token.substring(0, 15)}...`);
+    } catch (err) {
+      console.error(`Error marking token inactive (${token.substring(0, 15)}...):`, err.message);
+    }
+  }
+}
+
+/**
+ * Collects active, per-user+platform deduplicated FCM tokens for target user IDs.
+ * Keeps the most recently updated token per (userId, platform) pair.
+ * @param {Array<string>} userIds - Target user UIDs
+ * @param {Array<string>} allowedAppTypes - Allowed appType values ("student", "admin")
+ * @param {string|null} excludeUserId - Optional sender UID to exclude
+ * @return {Promise<{tokens: Array<string>, tokenMetaMap: Object, usersWithTokens: Set<string>}>}
+ */
+async function collectUserTokens(userIds, allowedAppTypes = ["student"], excludeUserId = null) {
+  const uniqueUserIds = [...new Set((userIds || []).filter((id) => id && id !== excludeUserId))];
+  const platformTokensMap = new Map();
+  const tokenMetaMap = {};
+  const usersWithTokens = new Set();
+
+  if (uniqueUserIds.length === 0) {
+    return { tokens: [], tokenMetaMap, usersWithTokens };
+  }
+
+  const db = admin.firestore();
+
+  for (let i = 0; i < uniqueUserIds.length; i += TOKEN_QUERY_CONCURRENCY) {
+    const chunk = uniqueUserIds.slice(i, i + TOKEN_QUERY_CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (uid) => {
+        try {
+          const snapshot = await db
+            .collection("user_tokens")
+            .where("userId", "==", uid)
+            .where("isActive", "==", true)
+            .get();
+
+          if (snapshot.empty) return;
+
+          const userPlatforms = {};
+          snapshot.forEach((doc) => {
+            const tokenData = doc.data();
+            const tokenAppType = tokenData.appType || "student";
+            if (!allowedAppTypes.includes(tokenAppType)) return;
+
+            const token = tokenData.token || doc.id;
+            if (!token || typeof token !== "string") return;
+
+            const platform = tokenData.platform || "unknown";
+            const ts = getTokenTimestampMs(tokenData);
+
+            if (!userPlatforms[platform] || ts >= userPlatforms[platform].ts) {
+              userPlatforms[platform] = {
+                token,
+                ts,
+                appType: tokenAppType,
+              };
+            }
+          });
+
+          const platformEntries = Object.entries(userPlatforms);
+          if (platformEntries.length > 0) {
+            usersWithTokens.add(uid);
+          }
+
+          platformEntries.forEach(([platform, info]) => {
+            const key = `${uid}_${platform}_${info.appType}`;
+            platformTokensMap.set(key, info.token);
+            tokenMetaMap[info.token] = {
+              userId: uid,
+              platform,
+              appType: info.appType,
+            };
+          });
+        } catch (err) {
+          console.error(`Error fetching tokens for user ${uid}:`, err.message);
+        }
+      })
+    );
+  }
+
+  const tokens = [...new Set(platformTokensMap.values())];
+  return { tokens, tokenMetaMap, usersWithTokens };
+}
+
+/**
+ * Sends a payload to a list of tokens in 500-token multicast batches and deactivates invalid tokens.
+ * @param {Array<string>} tokens - Target FCM tokens
+ * @param {Object} payload - FCM payload without tokens/token/topic
+ * @param {Object} tokenMetaMap - Optional debug metadata keyed by token
+ * @return {Promise<{totalTokens: number, successCount: number, failureCount: number, results: Array<Object>}>}
+ */
+async function sendMulticastWithCleanup(tokens, payload, tokenMetaMap = {}) {
+  const uniqueTokens = [...new Set((tokens || []).filter(Boolean))];
+  if (uniqueTokens.length === 0) {
+    return { totalTokens: 0, successCount: 0, failureCount: 0, results: [] };
+  }
+
+  let successCount = 0;
+  let failureCount = 0;
+  const results = [];
+  const tokensToDeactivate = [];
+
+  for (let i = 0; i < uniqueTokens.length; i += FCM_MULTICAST_BATCH_SIZE) {
+    const tokenBatch = uniqueTokens.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
+    const response = await admin.messaging().sendEachForMulticast({
+      ...payload,
+      tokens: tokenBatch,
+    });
+
+    successCount += response.successCount;
+    failureCount += response.failureCount;
+
+    response.responses.forEach((resp, idx) => {
+      const token = tokenBatch[idx];
+      const meta = tokenMetaMap[token] || {};
+
+      if (resp.success) {
+        results.push({
+          token,
+          platform: meta.platform || "unknown",
+          success: true,
+          messageId: resp.messageId,
+        });
+      } else {
+        const errorCode = resp.error?.code;
+        const errorMessage = resp.error?.message || "Unknown error";
+        console.error(
+          `FCM send failed (${meta.userId || "unknown"} / ${meta.platform || "unknown"}) token=${token.substring(0, 15)}...: ${errorMessage} [${errorCode}]`
+        );
+        if (errorCode === "messaging/third-party-auth-error") {
+          console.error("APNS authentication error - check Firebase Console Apple app APNs configuration");
+        }
+        if (isInvalidTokenError(resp.error)) {
+          tokensToDeactivate.push(token);
+        }
+        results.push({
+          token,
+          platform: meta.platform || "unknown",
+          success: false,
+          error: errorMessage,
+          code: errorCode,
+        });
+      }
+    });
+  }
+
+  if (tokensToDeactivate.length > 0) {
+    await deactivateTokens(tokensToDeactivate);
+  }
+
+  return {
+    totalTokens: uniqueTokens.length,
+    successCount,
+    failureCount,
+    results,
+  };
+}
+
+/**
+ * Fetches all user IDs matching a Firestore role (or all users if role is omitted).
+ * @param {string|null} role - "student", "admin", or null for all users
+ * @return {Promise<Array<string>>}
+ */
+async function getUserIdsByRole(role = null) {
+  const usersRef = admin.firestore().collection("users");
+  const snapshot = role ? await usersRef.where("role", "==", role).get() : await usersRef.get();
+  return snapshot.docs.map((doc) => doc.id);
+}
+
+/**
+ * Formats chat message preview text cleanly for push notification bodies.
+ * @param {Object} messageData - Chat message document data
+ * @param {string} emptyFallback - Default body text when message has no text/attachments
+ * @return {string}
+ */
+function formatMessagePreview(messageData, emptyFallback = "New message") {
+  const text = typeof messageData.text === "string" ? messageData.text.trim() : "";
+  if (text) {
+    return text.length > 100 ? `${text.substring(0, 97)}...` : text;
+  }
+  if (messageData.type === "voice" || messageData.voiceMessage) {
+    return "Sent a voice message";
+  }
+  if (Array.isArray(messageData.attachments) && messageData.attachments.length > 0) {
+    return "Sent an attachment";
+  }
+  return emptyFallback;
+}
 
 // Send push notification when a new message is created
-// Updated: Added CPU limits and appType filter for iOS notifications
 exports.sendChatNotification = onDocumentCreated({
   document: "messages/{messageId}",
+  region: FIRESTORE_TRIGGER_REGION,
   cpu: 0.5,
-  memory: "256MiB"
+  memory: "256MiB",
 }, async (event) => {
   try {
     const snapshot = event.data;
@@ -19,453 +294,100 @@ exports.sendChatNotification = onDocumentCreated({
     }
 
     const messageData = snapshot.data();
-    const { text, senderId, senderName, receiverId, isGroup, isBroadcast } = messageData;
+    const { senderId, senderName, receiverId, isGroup, isBroadcast } = messageData;
 
-    // Create payload with BOTH notification and data fields for iOS compatibility
     const payload = {
       notification: {
-        title: `New message from ${senderName || 'Someone'}`,
-        body: text && text.length > 100 ? `${text.substring(0, 97)}...` : (text || 'New message')
+        title: `New message from ${senderName || "Someone"}`,
+        body: formatMessagePreview(messageData, "New message"),
       },
       data: {
         type: "chat",
         messageId: event.params.messageId,
+        chatId: event.params.messageId,
         senderId: senderId || "",
         senderName: senderName || "",
-        click_action: "FLUTTER_NOTIFICATION_CLICK"
+        url: "/chat",
+        click_action: "FLUTTER_NOTIFICATION_CLICK",
       },
       android: {
         priority: "high",
         notification: {
-          channel_id: "chat_channel"
-        }
+          channel_id: "chat_channel",
+        },
       },
       apns: {
         headers: {
-          "apns-priority": "10"
+          "apns-priority": "10",
         },
         payload: {
           aps: {
             badge: 1,
             sound: "default",
-            category: "CHAT_MESSAGE"
-          }
-        }
-      }
+            category: "CHAT_MESSAGE",
+          },
+        },
+      },
     };
 
-    // Log the payload for debugging
-    console.log("Sending chat notification with payload:", JSON.stringify(payload));
+    if (!receiverId && isBroadcast !== true) {
+      console.error("Message has no receiverId - cannot deliver notification");
+      return null;
+    }
 
-    // Determine how to send the notification
-    if (receiverId) {
-      console.log(`Processing message with receiverId: ${JSON.stringify(receiverId)}`);
+    // 1. Messages addressed to ADMIN (handles "ADMIN", "admin", "Admin")
+    if (typeof receiverId === "string" && receiverId.toUpperCase() === "ADMIN") {
+      const adminIds = await getUserIdsByRole("admin");
+      const { tokens, tokenMetaMap } = await collectUserTokens(adminIds, ["admin"], senderId);
 
-      // Handle different recipient formats
-      if (receiverId === 'ADMIN') {
-        // Get admin users to send to each one individually
-        try {
-          console.log('Finding admin users to send notifications to');
-          const adminUsersSnapshot = await admin.firestore()
-            .collection('users')
-            .where('role', '==', 'admin')
-            .get();
-
-          if (adminUsersSnapshot.empty) {
-            console.log('No admin users found');
-            return null;
-          }
-
-          // Send to each admin
-          for (const adminDoc of adminUsersSnapshot.docs) {
-            const adminId = adminDoc.id;
-            console.log(`Sending notification to admin: ${adminId}`);
-
-            try {
-              // Get admin FCM tokens (with appType filter for admin app)
-              const adminTokensSnapshot = await admin.firestore()
-                .collection('user_tokens')
-                .where('userId', '==', adminId)
-                .where('isActive', '==', true)
-                .where('appType', '==', 'admin')
-                .get();
-
-              if (adminTokensSnapshot.empty) {
-                console.log(`No FCM tokens found for admin ${adminId}`);
-                continue;
-              }
-
-              // Get the first token
-              const tokenDoc = adminTokensSnapshot.docs[0];
-              const token = tokenDoc.data().token;
-
-              // Send to the token using the Admin SDK with full payload
-              await admin.messaging().send({
-                token: token,
-                ...payload
-              });
-              console.log(`Successfully sent notification to admin ${adminId}`);
-            } catch (err) {
-              console.error(`Error sending to admin ${adminId}:`, err.message);
-            }
-          }
-
-          // Also send to admin topic as backup
-          await admin.messaging().send({
-            topic: "admin_chat",
-            ...payload
-          });
-          console.log('Successfully sent notification to admin_chat topic');
-        } catch (err) {
-          console.error('Error processing admin messages:', err.message);
+      if (tokens.length > 0) {
+        const sendSummary = await sendMulticastWithCleanup(tokens, payload, tokenMetaMap);
+        console.log(`Admin chat send summary: ${sendSummary.successCount}/${sendSummary.totalTokens} sent`);
+        if (sendSummary.successCount > 0) {
+          return null;
         }
+      }
+
+      // Fall back to admin_chat topic only when no direct admin token succeeded
+      await admin.messaging().send({
+        topic: "admin_chat",
+        ...payload,
+      });
+      console.log("Sent fallback notification to admin_chat topic");
+      return null;
+    }
+
+    // 2. Broadcast messages to all students
+    if (receiverId === "ALL" || (typeof receiverId === "string" && receiverId.toUpperCase() === "ALL") || isBroadcast === true) {
+      const studentIds = await getUserIdsByRole("student");
+      const { tokens, tokenMetaMap } = await collectUserTokens(studentIds, ["student"], senderId);
+      const sendSummary = await sendMulticastWithCleanup(tokens, payload, tokenMetaMap);
+      console.log(`Broadcast chat send summary: ${sendSummary.successCount}/${sendSummary.totalTokens} sent`);
+      return null;
+    }
+
+    // 3. Group messages (array of recipient UIDs)
+    if (isGroup && Array.isArray(receiverId)) {
+      const { tokens, tokenMetaMap } = await collectUserTokens(receiverId, ["student"], senderId);
+      const sendSummary = await sendMulticastWithCleanup(tokens, payload, tokenMetaMap);
+      console.log(`Group chat send summary: ${sendSummary.successCount}/${sendSummary.totalTokens} sent`);
+      return null;
+    }
+
+    // 4. Direct message to a specific user UID (supports both student and admin UIDs)
+    if (typeof receiverId === "string") {
+      const recipientDoc = await admin.firestore().collection("users").doc(receiverId).get();
+      const recipientRole = recipientDoc.exists ? recipientDoc.data().role : "student";
+      const allowedAppTypes = recipientRole === "admin" ? ["admin"] : ["student"];
+
+      const { tokens, tokenMetaMap } = await collectUserTokens([receiverId], allowedAppTypes);
+      if (tokens.length === 0) {
+        console.log(`No active ${allowedAppTypes.join("/")} FCM tokens found for user ${receiverId}`);
         return null;
       }
 
-      // Handle broadcast messages to ALL students
-      else if (receiverId === 'ALL' || isBroadcast === true) {
-        console.log('\n=== Broadcast Chat Message Debug ===');
-        console.log(`Sender: ${senderName}`);
-        console.log(`Message: ${text ? text.substring(0, 50) : 'N/A'}...`);
-
-        try {
-          // Send ONLY to individual student tokens to avoid duplicate notifications
-          // (Previously sent to topics AND individual tokens, causing duplicates)
-          console.log('Querying for all student users...');
-          const studentUsersSnapshot = await admin.firestore()
-            .collection('users')
-            .where('role', '==', 'student')
-            .get();
-
-          if (studentUsersSnapshot.empty) {
-            console.log('❌ No student users found');
-            console.log('=== End Broadcast Chat Message Debug ===\n');
-            return null;
-          }
-
-          console.log(`Found ${studentUsersSnapshot.size} student users`);
-
-          // Collect all student tokens with platform deduplication
-          console.log('Collecting student tokens...');
-          const platformTokensMap = new Map(); // userId -> { platform -> token }
-          const tokenPromises = [];
-
-          for (const studentDoc of studentUsersSnapshot.docs) {
-            const studentId = studentDoc.id;
-            tokenPromises.push(
-              admin.firestore()
-                .collection('user_tokens')
-                .where('userId', '==', studentId)
-                .where('isActive', '==', true)
-                .where('appType', '==', 'student')
-                .get()
-                .then(snapshot => {
-                  if (!snapshot.empty) {
-                    const userPlatforms = {};
-                    snapshot.forEach(doc => {
-                      const tokenData = doc.data();
-                      const platform = tokenData.platform || 'unknown';
-                      const lastUsed = tokenData.lastUsed?.toDate?.() || tokenData.createdAt?.toDate?.() || new Date(0);
-
-                      // Keep only the most recent token per platform per user
-                      if (!userPlatforms[platform] || lastUsed > userPlatforms[platform].lastUsed) {
-                        userPlatforms[platform] = {
-                          token: tokenData.token,
-                          lastUsed: lastUsed
-                        };
-                      }
-                    });
-
-                    // Add deduplicated tokens to map
-                    Object.entries(userPlatforms).forEach(([platform, data]) => {
-                      const key = `${studentId}_${platform}`;
-                      platformTokensMap.set(key, data.token);
-                    });
-                  }
-                })
-                .catch(err => {
-                  console.error(`Error getting tokens for student ${studentId}:`, err.message);
-                })
-            );
-          }
-
-          // Wait for all token queries to complete
-          await Promise.all(tokenPromises);
-
-          const allTokens = Array.from(platformTokensMap.values());
-          console.log(`Collected ${allTokens.length} deduplicated student tokens`);
-
-          // Send to all tokens with error tracking
-          if (allTokens.length > 0) {
-            let successCount = 0;
-            let failCount = 0;
-            let iosCount = 0;
-            let androidCount = 0;
-
-            // Send in batches of 10 to avoid overwhelming the function
-            const batchSize = 10;
-            for (let i = 0; i < allTokens.length; i += batchSize) {
-              const batch = allTokens.slice(i, i + batchSize);
-              const batchPromises = batch.map(async token => {
-                try {
-                  await admin.messaging().send({
-                    token: token,
-                    ...payload
-                  });
-                  successCount++;
-                  // Track platform if token indicates it (rough estimate)
-                  if (token.includes('iOS') || token.includes('APNS')) {
-                    iosCount++;
-                  } else {
-                    androidCount++;
-                  }
-                } catch (err) {
-                  failCount++;
-                  console.error(`Error sending to token ${token.substring(0, 10)}...:`, err.message);
-
-                  if (err.code === 'messaging/third-party-auth-error') {
-                    console.error(`   ⚠️ APNS authentication error for token ${token.substring(0, 10)}...`);
-                  }
-                }
-              });
-
-              await Promise.all(batchPromises);
-              console.log(`Sent batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(allTokens.length / batchSize)}`);
-            }
-
-            console.log(`\n📊 Broadcast Send Summary:`);
-            console.log(`   Total tokens: ${allTokens.length}`);
-            console.log(`   ✅ Successful: ${successCount}`);
-            console.log(`   ❌ Failed: ${failCount}`);
-          }
-
-          console.log('=== End Broadcast Chat Message Debug ===\n');
-        } catch (err) {
-          console.error('Error processing broadcast messages:', err.message);
-          console.error(err);
-        }
-        return null;
-      }
-
-      // Handle group messages (array of recipients)
-      if (isGroup && Array.isArray(receiverId)) {
-        console.log(`\n=== Group Chat Message Debug ===`);
-        console.log(`Sender: ${senderName}`);
-        console.log(`Recipients: ${receiverId.length}`);
-        console.log(`Message: ${text ? text.substring(0, 50) : 'N/A'}...`);
-
-        // Process each recipient
-        for (const recipId of receiverId) {
-          try {
-            console.log(`\nProcessing recipient: ${recipId}`);
-
-            // Query the user_tokens collection for this user's tokens
-            const userTokensSnapshot = await admin.firestore()
-              .collection('user_tokens')
-              .where('userId', '==', recipId)
-              .where('isActive', '==', true)
-              .where('appType', '==', 'student')
-              .get();
-
-            if (userTokensSnapshot.empty) {
-              console.log(`  ❌ No FCM tokens found for user ${recipId}`);
-              continue;
-            }
-
-            console.log(`  Found ${userTokensSnapshot.size} tokens`);
-
-            // Deduplicate by platform
-            const platformTokens = {};
-            userTokensSnapshot.forEach(doc => {
-              const tokenData = doc.data();
-              const platform = tokenData.platform || 'unknown';
-              const lastUsed = tokenData.lastUsed?.toDate?.() || tokenData.createdAt?.toDate?.() || new Date(0);
-
-              if (!platformTokens[platform] || lastUsed > platformTokens[platform].lastUsed) {
-                platformTokens[platform] = {
-                  token: tokenData.token,
-                  lastUsed: lastUsed
-                };
-              }
-            });
-
-            // Send to each platform
-            for (const [platform, tokenData] of Object.entries(platformTokens)) {
-              const token = tokenData.token;
-
-              try {
-                await admin.messaging().send({
-                  token: token,
-                  ...payload
-                });
-                console.log(`  ✅ Sent to ${platform}: ${token.substring(0, 20)}...`);
-              } catch (err) {
-                console.error(`  ❌ Failed to send to ${platform}:`, err.message);
-
-                // Check if the token is invalid
-                if (err.code === 'messaging/invalid-registration-token' ||
-                  err.code === 'messaging/registration-token-not-registered') {
-                  try {
-                    const tokenDocs = await admin.firestore()
-                      .collection('user_tokens')
-                      .where('token', '==', token)
-                      .get();
-
-                    for (const doc of tokenDocs.docs) {
-                      await doc.ref.update({
-                        isActive: false,
-                        deletedAt: admin.firestore.FieldValue.serverTimestamp()
-                      });
-                    }
-                    console.log(`  ✓ Marked token as inactive`);
-                  } catch (updateErr) {
-                    console.error(`  ✗ Error updating token status:`, updateErr.message);
-                  }
-                } else if (err.code === 'messaging/third-party-auth-error') {
-                  console.error(`  ⚠️ APNS authentication error`);
-                }
-              }
-            }
-          } catch (err) {
-            console.error(`Error processing user ${recipId}:`, err.message);
-          }
-        }
-        console.log(`\n=== End Group Chat Message Debug ===\n`);
-      }
-      // Handle direct messages (single recipient string)
-      else if (typeof receiverId === 'string' && receiverId !== 'ADMIN') {
-        // This is a direct message to a specific user
-        try {
-          console.log(`\n=== Direct Chat Message Debug ===`);
-          console.log(`Receiver ID: ${receiverId}`);
-          console.log(`Sender: ${senderName}`);
-          console.log(`Message: ${text ? text.substring(0, 50) : 'N/A'}...`);
-
-          // Query the user_tokens collection for this user's tokens
-          const userTokensSnapshot = await admin.firestore()
-            .collection('user_tokens')
-            .where('userId', '==', receiverId)
-            .where('isActive', '==', true)
-            .where('appType', '==', 'student')
-            .get();
-
-          console.log(`Found ${userTokensSnapshot.size} student tokens`);
-
-          if (userTokensSnapshot.empty) {
-            console.log(`❌ No FCM tokens found for user ${receiverId}`);
-            console.log(`=== End Direct Chat Message Debug ===\n`);
-            return null;
-          }
-
-          // Log token details
-          console.log(`\nToken Details:`);
-          userTokensSnapshot.forEach((doc, index) => {
-            const tokenData = doc.data();
-            console.log(`  Token ${index + 1}:`);
-            console.log(`    - Platform: ${tokenData.platform || 'unknown'}`);
-            console.log(`    - Token: ${tokenData.token ? tokenData.token.substring(0, 40) + '...' : 'MISSING'}`);
-            console.log(`    - appType: ${tokenData.appType || 'MISSING'}`);
-          });
-
-          // Deduplicate tokens by platform (one notification per device type)
-          const platformTokens = {};
-          userTokensSnapshot.forEach(doc => {
-            const tokenData = doc.data();
-            const platform = tokenData.platform || 'unknown';
-            const lastUsed = tokenData.lastUsed?.toDate?.() || tokenData.createdAt?.toDate?.() || new Date(0);
-
-            if (!platformTokens[platform] || lastUsed > platformTokens[platform].lastUsed) {
-              platformTokens[platform] = {
-                token: tokenData.token,
-                lastUsed: lastUsed
-              };
-            }
-          });
-
-          console.log(`\nDeduplicated tokens by platform:`);
-          Object.keys(platformTokens).forEach(platform => {
-            console.log(`  - ${platform}: ${platformTokens[platform].token.substring(0, 40)}...`);
-          });
-
-          // Send to each platform
-          const sendResults = [];
-          for (const [platform, tokenData] of Object.entries(platformTokens)) {
-            const token = tokenData.token;
-
-            try {
-              console.log(`\n📤 Sending to ${platform} token: ${token.substring(0, 40)}...`);
-
-              const response = await admin.messaging().send({
-                token: token,
-                ...payload
-              });
-
-              console.log(`✅ ${platform} chat notification sent successfully:`, {
-                messageId: response,
-                platform: platform
-              });
-
-              sendResults.push({ platform, success: true, response });
-            } catch (err) {
-              console.error(`\n❌ ${platform} chat notification FAILED:`, {
-                platform: platform,
-                error: err.message,
-                code: err.code,
-                tokenPreview: token.substring(0, 40) + '...'
-              });
-
-              // Check if the token is invalid
-              if (err.code === 'messaging/invalid-registration-token' ||
-                err.code === 'messaging/registration-token-not-registered') {
-                console.error(`   ⚠️ Token is invalid/expired - marking as inactive`);
-                try {
-                  // Find the token document and mark as inactive
-                  const tokenDocs = await admin.firestore()
-                    .collection('user_tokens')
-                    .where('token', '==', token)
-                    .get();
-
-                  for (const doc of tokenDocs.docs) {
-                    await doc.ref.update({
-                      isActive: false,
-                      deletedAt: admin.firestore.FieldValue.serverTimestamp()
-                    });
-                  }
-                  console.log(`   ✓ Marked token as inactive`);
-                } catch (updateErr) {
-                  console.error(`   ✗ Error updating token status:`, updateErr.message);
-                }
-              } else if (err.code === 'messaging/third-party-auth-error') {
-                console.error(`   ⚠️ APNS authentication error - check Firebase APNS configuration`);
-              }
-
-              sendResults.push({ platform, success: false, error: err.message, code: err.code });
-            }
-          }
-
-          const successCount = sendResults.filter(r => r.success).length;
-          const failCount = sendResults.filter(r => !r.success).length;
-
-          console.log(`\n📊 Direct Chat Send Summary:`);
-          console.log(`   Total platforms: ${sendResults.length}`);
-          console.log(`   ✅ Successful: ${successCount}`);
-          console.log(`   ❌ Failed: ${failCount}`);
-
-          if (failCount > 0) {
-            console.log(`\n   Failed platforms:`);
-            sendResults.filter(r => !r.success).forEach(result => {
-              console.log(`     - ${result.platform}: ${result.error} (${result.code})`);
-            });
-          }
-
-          console.log(`=== End Direct Chat Message Debug ===\n`);
-        } catch (err) {
-          console.error(`Error processing direct message to user ${receiverId}:`, err.message);
-          console.error(err);
-        }
-      }
-    } else {
-      console.error('Message has no receiverId - cannot deliver notification');
+      const sendSummary = await sendMulticastWithCleanup(tokens, payload, tokenMetaMap);
+      console.log(`Direct chat send summary for ${receiverId}: ${sendSummary.successCount}/${sendSummary.totalTokens} sent`);
     }
 
     return null;
@@ -478,8 +400,9 @@ exports.sendChatNotification = onDocumentCreated({
 // Send push notification when a new notification is created
 exports.sendPushNotification = onDocumentCreated({
   document: "notifications/{notificationId}",
+  region: FIRESTORE_TRIGGER_REGION,
   cpu: 0.5,
-  memory: "256MiB"
+  memory: "256MiB",
 }, async (event) => {
   try {
     const snapshot = event.data;
@@ -489,20 +412,23 @@ exports.sendPushNotification = onDocumentCreated({
     }
 
     const notificationData = snapshot.data();
-    const { title, body, type, recipients, sender, courseId, link, timestamp } = notificationData;
+    const { title, body, type, recipients, sender, courseId, link, targetApp, skipPush } = notificationData;
 
-    // Skip content update types — FCM is sent directly by contentUpdates.js via sendFcmToUsers()
-    // to avoid double push notifications. The notification doc is kept for in-app display only.
-    if (type === 'content_update' || type === 'content_item_update') {
-      console.log(`Skipping FCM for ${type} notification ${event.params.notificationId} — handled by contentUpdates.js`);
+    // Skip content update types and consolidated assignment records that send FCM directly
+    if (type === "content_update" || type === "content_item_update" || skipPush === true) {
+      console.log(`Skipping FCM for ${type} notification ${event.params.notificationId} — handled directly`);
       return null;
     }
 
-    // Create payload structure matching what the student app expects
+    const allowedAppTypes =
+      targetApp === "admin" ? ["admin"] :
+      targetApp === "student" ? ["student"] :
+      ["student", "admin"];
+
     const payload = {
       notification: {
-        title: title || 'Notification',
-        body: body && body.length > 100 ? `${body.substring(0, 97)}...` : (body || '')
+        title: title || "Notification",
+        body: body && body.length > 100 ? `${body.substring(0, 97)}...` : (body || ""),
       },
       data: {
         type: type || "notification",
@@ -510,187 +436,110 @@ exports.sendPushNotification = onDocumentCreated({
         senderId: sender || "",
         courseId: courseId || "",
         link: link || "",
-        click_action: "FLUTTER_NOTIFICATION_CLICK"
+        url: link || "",
+        click_action: "FLUTTER_NOTIFICATION_CLICK",
       },
       android: {
         priority: "high",
-        ttl: 86400000, // 24 hour availability
+        ttl: 86400000,
         notification: {
-          channel_id: type === "chat" ? "chat_channel" : "general_channel" // Match the student app's channel IDs
-        }
+          channel_id: type === "chat" ? "chat_channel" : "general_channel",
+        },
       },
       apns: {
         headers: {
-          "apns-priority": "10"
+          "apns-priority": "10",
         },
         payload: {
           aps: {
             badge: 1,
-            sound: "default"
-          }
-        }
-      }
+            sound: "default",
+          },
+        },
+      },
     };
 
-    // Log the payload for debugging
-    console.log("Sending push notification with payload:", JSON.stringify(payload));
+    if (Array.isArray(recipients) && recipients.length > 0) {
+      // Expand role placeholder "admin" to real admin UIDs
+      let resolvedRecipientIds = recipients.filter((id) => id && id !== "admin");
+      if (recipients.includes("admin")) {
+        const adminIds = await getUserIdsByRole("admin");
+        resolvedRecipientIds = [...new Set([...resolvedRecipientIds, ...adminIds])];
+      }
 
-    // Determine how to send the notification
-    if (recipients && recipients.length > 0) {
-      console.log(`Sending targeted notification to ${recipients.length} recipients`);
+      const { tokens, tokenMetaMap, usersWithTokens } = await collectUserTokens(
+        resolvedRecipientIds,
+        allowedAppTypes
+      );
 
-      // Process each recipient
-      const sendPromises = recipients.map(async recipientId => {
-        console.log(`\n=== sendPushNotification Debug ===`);
-        console.log(`Getting FCM tokens for user ${recipientId}`);
-        console.log(`Notification type: ${type || 'unknown'}`);
-        console.log(`Notification ID: ${event.params.notificationId}`);
+      if (tokens.length > 0) {
+        const sendSummary = await sendMulticastWithCleanup(tokens, payload, tokenMetaMap);
+        console.log(`Targeted push summary: ${sendSummary.successCount}/${sendSummary.totalTokens} sent`);
+      }
 
-        try {
-          // Query the user_tokens collection for this user's tokens
-          const userTokensSnapshot = await admin.firestore()
-            .collection('user_tokens')
-            .where('userId', '==', recipientId)
-            .where('isActive', '==', true)
-            .where('appType', '==', 'student')
-            .get();
-
-          console.log(`Found ${userTokensSnapshot.size} student tokens for user ${recipientId}`);
-
-          if (userTokensSnapshot.size > 0) {
-            console.log(`Token details:`);
-            userTokensSnapshot.forEach((doc, index) => {
-              const tokenData = doc.data();
-              console.log(`  Token ${index + 1}:`);
-              console.log(`    - Platform: ${tokenData.platform || 'unknown'}`);
-              console.log(`    - Token: ${tokenData.token ? tokenData.token.substring(0, 40) + '...' : 'MISSING'}`);
-              console.log(`    - appType: ${tokenData.appType || 'MISSING'}`);
-            });
-          } else {
-            console.log(`❌ NO TOKENS FOUND for user ${recipientId}`);
-            console.log(`   Query filters: userId=${recipientId}, isActive=true, appType=student`);
-          }
-
-          if (userTokensSnapshot.empty) {
-            console.log(`No FCM tokens found for user ${recipientId}, sending to topic instead`);
-            return admin.messaging().send({
-              topic: `user_${recipientId}`,
-              ...payload
-            });
-          }
-
-          // Get all tokens for this user
-          const tokens = [];
-          userTokensSnapshot.forEach(doc => {
-            tokens.push(doc.data().token);
-          });
-
-          console.log(`Sending to ${tokens.length} tokens for user ${recipientId}`);
-
-          if (tokens.length === 0) {
-            console.log(`No active tokens for user ${recipientId}`);
-            return null;
-          } else if (tokens.length === 1) {
-            // If only one token, use simple send
-            console.log(`Sending to single token: ${tokens[0].substring(0, 40)}...`);
-            try {
-              const response = await admin.messaging().send({
-                token: tokens[0],
-                ...payload
-              });
-              console.log(`✅ Notification sent successfully:`, response);
-              return response;
-            } catch (sendError) {
-              console.error(`❌ Failed to send notification:`, {
-                error: sendError.message,
-                code: sendError.code,
-                tokenPreview: tokens[0].substring(0, 40) + '...'
-              });
-              throw sendError;
-            }
-          } else {
-            // If multiple tokens, use sendEachForMulticast (sendMulticast deprecated in admin v12+)
-            console.log(`Sending to ${tokens.length} tokens using sendEachForMulticast`);
-            try {
-              const response = await admin.messaging().sendEachForMulticast({
-                tokens,
-                ...payload
-              });
-              console.log(`✅ Multicast result:`, {
-                successCount: response.successCount,
-                failureCount: response.failureCount,
-                totalTokens: tokens.length
-              });
-              if (response.failureCount > 0) {
-                console.error(`❌ ${response.failureCount} tokens failed:`);
-                response.responses.forEach((resp, index) => {
-                  if (!resp.success) {
-                    console.error(`  - Token ${index + 1}: ${resp.error?.message || 'Unknown error'}`);
-                  }
-                });
-              }
-              return response;
-            } catch (sendError) {
-              console.error(`❌ sendEachForMulticast failed:`, {
-                error: sendError.message,
-                code: sendError.code
-              });
-              throw sendError;
-            }
-          }
-        } catch (err) {
-          console.error(`❌ Error sending to user ${recipientId}:`, {
-            error: err.message,
-            code: err.code,
-            stack: err.stack
-          });
-          // Fallback to topic if token retrieval fails
-          console.log(`Falling back to topic: user_${recipientId}`);
-          return admin.messaging().send({
-            topic: `user_${recipientId}`,
-            ...payload
-          });
-        }
-      });
-
-      await Promise.all(sendPromises);
-      console.log(`Successfully sent targeted notifications to ${recipients.length} recipients`);
+      // Preserve user_${uid} topic fallback only for student users without any registered token
+      if (allowedAppTypes.includes("student")) {
+        const topicFallbackUsers = recipients.filter(
+          (id) => id && id !== "admin" && !usersWithTokens.has(id)
+        );
+        await Promise.all(
+          topicFallbackUsers.map((uid) =>
+            admin.messaging().send({
+              topic: `user_${uid}`,
+              ...payload,
+            }).catch((err) => {
+              console.warn(`Topic fallback failed for user_${uid}:`, err.message);
+            })
+          )
+        );
+      }
     } else {
-      // Broadcast: send to global notifications topic
-      console.log('Sending broadcast notification');
-      await admin.messaging().send({
-        topic: "notifications",
-        ...payload
-      });
-      console.log('Successfully sent broadcast notification');
+      // Broadcast notification: send directly to active tokens matching targetApp
+      const targetRole =
+        targetApp === "admin" ? "admin" :
+        targetApp === "student" ? "student" :
+        null;
+
+      const userIds = await getUserIdsByRole(targetRole);
+      const { tokens, tokenMetaMap } = await collectUserTokens(userIds, allowedAppTypes);
+
+      if (tokens.length > 0) {
+        const sendSummary = await sendMulticastWithCleanup(tokens, payload, tokenMetaMap);
+        console.log(`Broadcast push summary: ${sendSummary.successCount}/${sendSummary.totalTokens} sent`);
+      } else {
+        const fallbackTopic = targetApp === "admin" ? "admin_notifications" : "notifications";
+        await admin.messaging().send({
+          topic: fallbackTopic,
+          ...payload,
+        });
+        console.log(`No active tokens found; sent broadcast to topic ${fallbackTopic}`);
+      }
     }
 
     return null;
   } catch (error) {
     console.error("Error sending notification:", error);
-    console.error("Error details:", error.message, error.stack);
     return null;
   }
 });
 
 // Mark notification as read
-// Updated: Added CPU limits to reduce quota usage
 exports.markNotificationRead = onCall({
   cpu: 0.5,
-  memory: "256MiB"
+  memory: "256MiB",
 }, async (request) => {
-  // Check if user is authenticated
   if (!request.auth) {
-    throw new Error(
-      "unauthenticated - You must be logged in to mark notifications as read"
+    throw new HttpsError(
+      "unauthenticated",
+      "You must be logged in to mark notifications as read"
     );
   }
 
-  const { notificationId } = request.data;
-
+  const { notificationId } = request.data || {};
   if (!notificationId) {
-    throw new Error(
-      "invalid-argument - Notification ID is required"
+    throw new HttpsError(
+      "invalid-argument",
+      "Notification ID is required"
     );
   }
 
@@ -700,19 +549,20 @@ exports.markNotificationRead = onCall({
       .doc(notificationId)
       .update({
         read: true,
-        readTimestamp: admin.firestore.FieldValue.serverTimestamp()
+        readTimestamp: admin.firestore.FieldValue.serverTimestamp(),
       });
 
     return { success: true };
   } catch (error) {
     console.error("Error marking notification as read:", error);
-    throw new Error(
-      "internal - Failed to mark notification as read"
+    throw new HttpsError(
+      "internal",
+      "Failed to mark notification as read"
     );
   }
 });
 
-// Send course assignment notification
+// Send course assignment notification (called by triggerCourseAssignmentNotification)
 exports.sendCourseAssignmentNotification = async (courseData, assignedUserIds, assignedByAdminId) => {
   try {
     console.log(`Sending course assignment notifications for course ${courseData.id} to ${assignedUserIds.length} users`);
@@ -720,24 +570,18 @@ exports.sendCourseAssignmentNotification = async (courseData, assignedUserIds, a
     const notificationResults = [];
     const errors = [];
 
-    // Get admin info for notification
-    let adminName = 'Admin';
+    let adminName = "Admin";
     try {
-      const adminDoc = await admin.firestore().collection('users').doc(assignedByAdminId).get();
+      const adminDoc = await admin.firestore().collection("users").doc(assignedByAdminId).get();
       if (adminDoc.exists) {
-        adminName = adminDoc.data().displayName || 'Admin';
+        adminName = adminDoc.data().displayName || "Admin";
       }
     } catch (error) {
-      console.warn('Could not fetch admin name:', error.message);
+      console.warn("Could not fetch admin name:", error.message);
     }
 
-    // Send notifications to each assigned user
-    // NOTE: The payload is created by sendPushNotification trigger based on notificationData
     for (const userId of assignedUserIds) {
       try {
-        console.log(`Processing course assignment notification for user ${userId}`);
-
-        // Create in-app notification record
         const notificationData = {
           title: "New Course Assigned",
           body: `You have been assigned to "${courseData.title}"`,
@@ -752,37 +596,29 @@ exports.sendCourseAssignmentNotification = async (courseData, assignedUserIds, a
           metadata: {
             courseTitle: courseData.title,
             assignedBy: adminName,
-            assignmentDate: new Date().toISOString()
-          }
+            assignmentDate: new Date().toISOString(),
+          },
         };
 
-        // Save notification to Firestore (this will trigger sendPushNotification)
-        // NOTE: We rely on the sendPushNotification trigger to send the push notification
-        // to avoid duplicate notifications. The trigger will handle token querying and sending.
         const notificationRef = await admin.firestore()
-          .collection('notifications')
+          .collection("notifications")
           .add(notificationData);
-
-        console.log(`Created notification record ${notificationRef.id} for user ${userId}`);
-        console.log(`Push notification will be sent via sendPushNotification trigger`);
 
         notificationResults.push({
           userId,
           notificationId: notificationRef.id,
-          status: 'success',
-          pushNotificationHandledBy: 'sendPushNotification_trigger'
+          status: "success",
+          pushNotificationHandledBy: "sendPushNotification_trigger",
         });
-
       } catch (error) {
         console.error(`Failed to send notification to user ${userId}:`, error.message);
         errors.push({
           userId,
-          error: error.message
+          error: error.message,
         });
       }
     }
 
-    // Log summary
     console.log(`Course assignment notification summary: ${notificationResults.length} successful, ${errors.length} failed`);
 
     return {
@@ -792,12 +628,11 @@ exports.sendCourseAssignmentNotification = async (courseData, assignedUserIds, a
       summary: {
         totalUsers: assignedUserIds.length,
         successful: notificationResults.length,
-        failed: errors.length
-      }
+        failed: errors.length,
+      },
     };
-
   } catch (error) {
-    console.error('Error in sendCourseAssignmentNotification:', error);
+    console.error("Error in sendCourseAssignmentNotification:", error);
     throw error;
   }
 };
@@ -810,206 +645,149 @@ exports.sendConsolidatedCourseAssignmentNotification = async (courseDataArray, a
     const notificationResults = [];
     const errors = [];
 
-    // Get admin info for notification
-    let adminName = 'Admin';
+    let adminName = "Admin";
     try {
-      const adminDoc = await admin.firestore().collection('users').doc(assignedByAdminId).get();
+      const adminDoc = await admin.firestore().collection("users").doc(assignedByAdminId).get();
       if (adminDoc.exists) {
         const adminData = adminDoc.data();
-        adminName = adminData.displayName || adminData.email || 'Admin';
+        adminName = adminData.displayName || adminData.email || "Admin";
       }
     } catch (adminError) {
-      console.warn('Could not fetch admin details:', adminError.message);
+      console.warn("Could not fetch admin details:", adminError.message);
     }
 
-    // Create consolidated notification message
     const courseCount = courseDataArray.length;
-    let title, body;
+    const title = courseCount === 1 ? "New Course Assigned" : "New Courses Assigned";
+    const body = courseCount === 1 ?
+      `You have been assigned to "${courseDataArray[0].title}" by ${adminName}` :
+      `You have been assigned to ${courseCount} new courses by ${adminName}`;
+
+    const deepLink = courseCount === 1 ? `/course/${courseDataArray[0].id}` : "/courses";
+    const notificationPayload = {
+      notification: { title, body },
+      data: {
+        type: "consolidated_course_assignment",
+        courseCount: courseCount.toString(),
+        courseIds: JSON.stringify(courseDataArray.map((c) => c.id)),
+        courseTitles: JSON.stringify(courseDataArray.map((c) => c.title)),
+        assignedBy: adminName,
+        assignedAt: new Date().toISOString(),
+        deepLink,
+        url: deepLink,
+        click_action: "FLUTTER_NOTIFICATION_CLICK",
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channel_id: "general_channel",
+        },
+      },
+      apns: {
+        headers: {
+          "apns-priority": "10",
+        },
+        payload: {
+          aps: {
+            badge: 1,
+            sound: "default",
+          },
+        },
+      },
+    };
 
     if (courseCount === 1) {
-      title = 'New Course Assigned';
-      body = `You have been assigned to "${courseDataArray[0].title}" by ${adminName}`;
-    } else {
-      title = 'New Courses Assigned';
-      body = `You have been assigned to ${courseCount} new courses by ${adminName}`;
+      notificationPayload.data.courseId = courseDataArray[0].id;
+      notificationPayload.data.courseName = courseDataArray[0].title;
     }
 
-    // Process each user
     for (const userId of assignedUserIds) {
       try {
-        console.log(`Sending consolidated notification to user ${userId}`);
-
-        // Get user's FCM tokens from flat collection
-        const tokensSnapshot = await admin.firestore()
-          .collection('user_tokens')
-          .where('userId', '==', userId)
-          .where('isActive', '==', true)
-          .where('appType', '==', 'student')
-          .get();
-
-        if (tokensSnapshot.empty) {
-          console.log(`No active FCM tokens found for user ${userId}`);
-          notificationResults.push({
-            userId,
-            success: false,
-            message: 'No active FCM tokens found'
-          });
-          continue;
-        }
-
-        // Create deep link - for multiple courses, link to course list or first course
-        const deepLink = courseCount === 1 ? `/course/${courseDataArray[0].id}` : '/courses';
-
-        // Create notification payload
-        const notificationPayload = {
-          notification: {
-            title,
-            body
-          },
-          data: {
-            type: 'consolidated_course_assignment',
-            courseCount: courseCount.toString(),
-            courseIds: JSON.stringify(courseDataArray.map(c => c.id)),
-            courseTitles: JSON.stringify(courseDataArray.map(c => c.title)),
-            assignedBy: adminName,
-            assignedAt: new Date().toISOString(),
-            deepLink: deepLink
-          }
-        };
-
-        // Add course-specific data for single course
-        if (courseCount === 1) {
-          notificationPayload.data.courseId = courseDataArray[0].id;
-          notificationPayload.data.courseName = courseDataArray[0].title;
-        }
-
-        // Send to user's devices (deduplicate and limit to recent tokens)
-        const tokenDocs = tokensSnapshot.docs;
-
-        // Group tokens by platform and get the most recent one for each platform
-        const platformTokens = {};
-        tokenDocs.forEach(doc => {
-          const tokenData = doc.data();
-          const platform = tokenData.platform || 'unknown';
-          const lastUsed = tokenData.lastUsed?.toDate?.() || tokenData.createdAt?.toDate?.() || new Date(0);
-
-          if (!platformTokens[platform] || lastUsed > platformTokens[platform].lastUsed) {
-            platformTokens[platform] = {
-              token: tokenData.token,
-              lastUsed: lastUsed
-            };
-          }
-        });
-
-        // Extract tokens from the platform groups (max 1 per platform)
-        const tokens = Object.values(platformTokens).map(p => p.token);
-        console.log(`Sending to ${tokens.length} deduplicated tokens (from ${tokenDocs.length} total tokens)`);
-
-        const sendPromises = tokens.map(token =>
-          admin.messaging().send({
-            ...notificationPayload,
-            token
-          }).catch(error => ({
-            token,
-            error: error.message
-          }))
-        );
-
-        const sendResults = await Promise.all(sendPromises);
-
-        // Process results
-        let successCount = 0;
-        let tokenErrors = [];
-
-        sendResults.forEach((result, index) => {
-          if (result.error) {
-            tokenErrors.push({
-              token: tokens[index],
-              error: result.error
-            });
-          } else {
-            successCount++;
-          }
-        });
-
-        // Create in-app notification for each course
+        // Always record in-app notifications even if the student currently has no registered device token.
+        // Mark skipPush so sendPushNotification does not double-send per course.
         for (const courseData of courseDataArray) {
-          const inAppNotification = {
+          await admin.firestore().collection("notifications").add({
             id: `course_assignment_${courseData.id}_${userId}_${Date.now()}`,
-            userId: userId,
-            type: 'course_assignment',
+            userId,
+            type: "course_assignment",
             title: `New Course: ${courseData.title}`,
             body: `You have been assigned to "${courseData.title}" by ${adminName}`,
             recipients: [userId],
             sender: assignedByAdminId,
             courseId: courseData.id,
             link: `/course/${courseData.id}`,
-            targetApp: 'student',
+            targetApp: "student",
+            skipPush: true,
             metadata: {
               courseName: courseData.title,
               assignedBy: adminName,
               assignedAt: new Date().toISOString(),
-              deepLink: `/course/${courseData.id}`
+              deepLink: `/course/${courseData.id}`,
             },
             read: false,
-            timestamp: admin.firestore.FieldValue.serverTimestamp()
-          };
-
-          await admin.firestore()
-            .collection('notifications')
-            .add(inAppNotification);
+            timestamp: admin.firestore.FieldValue.serverTimestamp(),
+          });
         }
+
+        const { tokens, tokenMetaMap } = await collectUserTokens([userId], ["student"]);
+        if (tokens.length === 0) {
+          notificationResults.push({
+            userId,
+            success: false,
+            message: "No active FCM tokens found (in-app notification created)",
+          });
+          continue;
+        }
+
+        const sendSummary = await sendMulticastWithCleanup(tokens, notificationPayload, tokenMetaMap);
+        const tokenErrors = sendSummary.results
+          .filter((r) => !r.success)
+          .map((r) => ({ token: r.token, error: r.error }));
 
         notificationResults.push({
           userId,
-          success: successCount > 0,
-          tokensAttempted: tokens.length,
-          tokensSuccessful: successCount,
-          tokenErrors: tokenErrors,
-          message: successCount > 0 ?
-            `Notification sent successfully to ${successCount}/${tokens.length} devices` :
-            `Failed to send notification to any device`
+          success: sendSummary.successCount > 0,
+          tokensAttempted: sendSummary.totalTokens,
+          tokensSuccessful: sendSummary.successCount,
+          tokenErrors,
+          message: sendSummary.successCount > 0 ?
+            `Notification sent successfully to ${sendSummary.successCount}/${sendSummary.totalTokens} devices` :
+            "Failed to send notification to any device",
         });
-
       } catch (userError) {
         console.error(`Error sending notification to user ${userId}:`, userError);
         errors.push({
           userId,
-          error: userError.message
+          error: userError.message,
         });
       }
     }
 
-    // Calculate summary
-    const totalSuccess = notificationResults.filter(r => r.success).length;
-    const totalFailed = notificationResults.filter(r => !r.success).length + errors.length;
-
-    console.log(`Consolidated notification summary: ${totalSuccess} successful, ${totalFailed} failed`);
+    const totalSuccess = notificationResults.filter((r) => r.success).length;
+    const totalFailed = notificationResults.filter((r) => !r.success).length + errors.length;
 
     return {
       success: totalSuccess > 0,
       results: notificationResults,
-      errors: errors,
+      errors,
       summary: {
         totalUsers: assignedUserIds.length,
-        totalSuccess: totalSuccess,
-        totalFailed: totalFailed,
-        coursesAssigned: courseDataArray.length
-      }
+        totalSuccess,
+        totalFailed,
+        coursesAssigned: courseDataArray.length,
+      },
     };
-
   } catch (error) {
-    console.error('Error in sendConsolidatedCourseAssignmentNotification:', error);
+    console.error("Error in sendConsolidatedCourseAssignmentNotification:", error);
     throw error;
   }
 };
 
 // Send push notification when a new community chat message is created
-// Updated: Added CPU limits and appType filter for iOS notifications
 exports.sendCommunityNotification = onDocumentCreated({
   document: "communityChat/{messageId}",
+  region: FIRESTORE_TRIGGER_REGION,
   cpu: 0.5,
-  memory: "256MiB"
+  memory: "256MiB",
 }, async (event) => {
   try {
     const snapshot = event.data;
@@ -1021,165 +799,48 @@ exports.sendCommunityNotification = onDocumentCreated({
     const messageData = snapshot.data();
     const { text, senderId, senderName } = messageData;
 
-    // Skip welcome messages to avoid notification spam
     if (text && text.includes("Welcome to the Community Chat!")) {
       console.log("Skipping notification for welcome message");
       return null;
     }
 
-    console.log('\n=== Community Chat Notification Debug ===');
-    console.log(`Sender: ${senderName} (${senderId})`);
-    console.log(`Message: ${text ? text.substring(0, 50) : 'N/A'}...`);
-
-    // Create payload with BOTH notification and data fields for iOS compatibility
     const payload = {
       notification: {
-        title: `New community message from ${senderName || 'Someone'}`,
-        body: text && text.length > 100 ? `${text.substring(0, 97)}...` : (text || 'New message')
+        title: `New community message from ${senderName || "Someone"}`,
+        body: formatMessagePreview(messageData, "New message"),
       },
       data: {
         type: "community_chat",
         messageId: event.params.messageId,
         senderId: senderId || "",
         senderName: senderName || "",
-        click_action: "FLUTTER_NOTIFICATION_CLICK"
+        url: "/chat?mode=community",
+        click_action: "FLUTTER_NOTIFICATION_CLICK",
       },
       android: {
         priority: "high",
         notification: {
-          channel_id: "community_channel"
-        }
+          channel_id: "community_channel",
+        },
       },
       apns: {
         headers: {
-          "apns-priority": "10"
+          "apns-priority": "10",
         },
         payload: {
           aps: {
             badge: 1,
             sound: "default",
-            category: "COMMUNITY_MESSAGE"
-          }
-        }
-      }
+            category: "COMMUNITY_MESSAGE",
+          },
+        },
+      },
     };
 
-    console.log("Payload created for community chat notification");
-
-    try {
-      // Send ONLY to individual tokens (no topics) to avoid duplicate notifications
-      // Get all users and send individually
-      const usersSnapshot = await admin.firestore()
-        .collection('users')
-        .get();
-
-      if (usersSnapshot.empty) {
-        console.log('❌ No users found');
-        console.log('=== End Community Chat Notification Debug ===\n');
-        return null;
-      }
-
-      console.log(`Found ${usersSnapshot.size} total users`);
-
-      // Collect all tokens with platform deduplication
-      console.log('Collecting user tokens...');
-      const platformTokensMap = new Map(); // userId_platform -> token
-      const tokenPromises = [];
-
-      for (const userDoc of usersSnapshot.docs) {
-        const userId = userDoc.id;
-        // Skip sending notification to the message sender
-        if (userId === senderId) {
-          console.log(`Skipping sender: ${userId}`);
-          continue;
-        }
-
-        tokenPromises.push(
-          admin.firestore()
-            .collection('user_tokens')
-            .where('userId', '==', userId)
-            .where('isActive', '==', true)
-            .where('appType', '==', 'student')
-            .get()
-            .then(snapshot => {
-              if (!snapshot.empty) {
-                const userPlatforms = {};
-                snapshot.forEach(doc => {
-                  const tokenData = doc.data();
-                  const platform = tokenData.platform || 'unknown';
-                  const lastUsed = tokenData.lastUsed?.toDate?.() || tokenData.createdAt?.toDate?.() || new Date(0);
-
-                  // Keep only the most recent token per platform per user
-                  if (!userPlatforms[platform] || lastUsed > userPlatforms[platform].lastUsed) {
-                    userPlatforms[platform] = {
-                      token: tokenData.token,
-                      lastUsed: lastUsed
-                    };
-                  }
-                });
-
-                // Add deduplicated tokens to map
-                Object.entries(userPlatforms).forEach(([platform, data]) => {
-                  const key = `${userId}_${platform}`;
-                  platformTokensMap.set(key, data.token);
-                });
-              }
-            })
-            .catch(err => {
-              console.error(`Error getting tokens for user ${userId}:`, err.message);
-            })
-        );
-      }
-
-      // Wait for all token queries to complete
-      await Promise.all(tokenPromises);
-
-      const allTokens = Array.from(platformTokensMap.values());
-      console.log(`Collected ${allTokens.length} deduplicated tokens (excluding sender)`);
-
-      // Send to all tokens with error tracking
-      if (allTokens.length > 0) {
-        let successCount = 0;
-        let failCount = 0;
-
-        // Send in batches of 10
-        const batchSize = 10;
-        for (let i = 0; i < allTokens.length; i += batchSize) {
-          const batch = allTokens.slice(i, i + batchSize);
-          const batchPromises = batch.map(async token => {
-            try {
-              await admin.messaging().send({
-                token: token,
-                ...payload
-              });
-              successCount++;
-            } catch (err) {
-              failCount++;
-              console.error(`Error sending to token ${token.substring(0, 10)}...:`, err.message);
-
-              if (err.code === 'messaging/third-party-auth-error') {
-                console.error(`   ⚠️ APNS authentication error`);
-              }
-            }
-          });
-
-          await Promise.all(batchPromises);
-          console.log(`Sent batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(allTokens.length / batchSize)}`);
-        }
-
-        console.log(`\n📊 Community Chat Send Summary:`);
-        console.log(`   Total tokens: ${allTokens.length}`);
-        console.log(`   ✅ Successful: ${successCount}`);
-        console.log(`   ❌ Failed: ${failCount}`);
-      } else {
-        console.log('No tokens to send to (all users may be offline or sender was only user)');
-      }
-
-      console.log('=== End Community Chat Notification Debug ===\n');
-    } catch (err) {
-      console.error('Error sending community notifications:', err.message);
-      console.error(err);
-    }
+    const userIds = await getUserIdsByRole(null);
+    const { tokens, tokenMetaMap } = await collectUserTokens(userIds, ["student", "admin"], senderId);
+    const sendSummary = await sendMulticastWithCleanup(tokens, payload, tokenMetaMap);
+    console.log(`Community chat send summary: ${sendSummary.successCount}/${sendSummary.totalTokens} sent`);
 
     return null;
   } catch (err) {
@@ -1189,11 +850,11 @@ exports.sendCommunityNotification = onDocumentCreated({
 });
 
 // Send push notification when a new past questions message is created
-// Updated: Added CPU limits and appType filter for iOS notifications
 exports.sendPastQuestionsNotification = onDocumentCreated({
   document: "pastQuestions/{messageId}",
+  region: FIRESTORE_TRIGGER_REGION,
   cpu: 0.5,
-  memory: "256MiB"
+  memory: "256MiB",
 }, async (event) => {
   try {
     const snapshot = event.data;
@@ -1205,165 +866,48 @@ exports.sendPastQuestionsNotification = onDocumentCreated({
     const messageData = snapshot.data();
     const { text, senderId, senderName } = messageData;
 
-    // Skip welcome messages to avoid notification spam
     if (text && text.includes("Welcome to Past Questions!")) {
       console.log("Skipping notification for welcome message");
       return null;
     }
 
-    console.log('\n=== Past Questions Notification Debug ===');
-    console.log(`Sender: ${senderName} (${senderId})`);
-    console.log(`Message: ${text ? text.substring(0, 50) : 'N/A'}...`);
-
-    // Create payload with BOTH notification and data fields for iOS compatibility
     const payload = {
       notification: {
-        title: `New past question from ${senderName || 'Someone'}`,
-        body: text && text.length > 100 ? `${text.substring(0, 97)}...` : (text || 'New question')
+        title: `New past question from ${senderName || "Someone"}`,
+        body: formatMessagePreview(messageData, "New question"),
       },
       data: {
         type: "past_questions",
         messageId: event.params.messageId,
         senderId: senderId || "",
         senderName: senderName || "",
-        click_action: "FLUTTER_NOTIFICATION_CLICK"
+        url: "/chat?mode=pastQuestions",
+        click_action: "FLUTTER_NOTIFICATION_CLICK",
       },
       android: {
         priority: "high",
         notification: {
-          channel_id: "past_questions_channel"
-        }
+          channel_id: "past_questions_channel",
+        },
       },
       apns: {
         headers: {
-          "apns-priority": "10"
+          "apns-priority": "10",
         },
         payload: {
           aps: {
             badge: 1,
             sound: "default",
-            category: "PAST_QUESTION"
-          }
-        }
-      }
+            category: "PAST_QUESTION",
+          },
+        },
+      },
     };
 
-    console.log("Payload created for past questions notification");
-
-    try {
-      // Send ONLY to individual tokens (no topics) to avoid duplicate notifications
-      // Get all users and send individually
-      const usersSnapshot = await admin.firestore()
-        .collection('users')
-        .get();
-
-      if (usersSnapshot.empty) {
-        console.log('❌ No users found');
-        console.log('=== End Past Questions Notification Debug ===\n');
-        return null;
-      }
-
-      console.log(`Found ${usersSnapshot.size} total users`);
-
-      // Collect all tokens with platform deduplication
-      console.log('Collecting user tokens...');
-      const platformTokensMap = new Map(); // userId_platform -> token
-      const tokenPromises = [];
-
-      for (const userDoc of usersSnapshot.docs) {
-        const userId = userDoc.id;
-        // Skip sending notification to the message sender
-        if (userId === senderId) {
-          console.log(`Skipping sender: ${userId}`);
-          continue;
-        }
-
-        tokenPromises.push(
-          admin.firestore()
-            .collection('user_tokens')
-            .where('userId', '==', userId)
-            .where('isActive', '==', true)
-            .where('appType', '==', 'student')
-            .get()
-            .then(snapshot => {
-              if (!snapshot.empty) {
-                const userPlatforms = {};
-                snapshot.forEach(doc => {
-                  const tokenData = doc.data();
-                  const platform = tokenData.platform || 'unknown';
-                  const lastUsed = tokenData.lastUsed?.toDate?.() || tokenData.createdAt?.toDate?.() || new Date(0);
-
-                  // Keep only the most recent token per platform per user
-                  if (!userPlatforms[platform] || lastUsed > userPlatforms[platform].lastUsed) {
-                    userPlatforms[platform] = {
-                      token: tokenData.token,
-                      lastUsed: lastUsed
-                    };
-                  }
-                });
-
-                // Add deduplicated tokens to map
-                Object.entries(userPlatforms).forEach(([platform, data]) => {
-                  const key = `${userId}_${platform}`;
-                  platformTokensMap.set(key, data.token);
-                });
-              }
-            })
-            .catch(err => {
-              console.error(`Error getting tokens for user ${userId}:`, err.message);
-            })
-        );
-      }
-
-      // Wait for all token queries to complete
-      await Promise.all(tokenPromises);
-
-      const allTokens = Array.from(platformTokensMap.values());
-      console.log(`Collected ${allTokens.length} deduplicated tokens (excluding sender)`);
-
-      // Send to all tokens with error tracking
-      if (allTokens.length > 0) {
-        let successCount = 0;
-        let failCount = 0;
-
-        // Send in batches of 10
-        const batchSize = 10;
-        for (let i = 0; i < allTokens.length; i += batchSize) {
-          const batch = allTokens.slice(i, i + batchSize);
-          const batchPromises = batch.map(async token => {
-            try {
-              await admin.messaging().send({
-                token: token,
-                ...payload
-              });
-              successCount++;
-            } catch (err) {
-              failCount++;
-              console.error(`Error sending to token ${token.substring(0, 10)}...:`, err.message);
-
-              if (err.code === 'messaging/third-party-auth-error') {
-                console.error(`   ⚠️ APNS authentication error`);
-              }
-            }
-          });
-
-          await Promise.all(batchPromises);
-          console.log(`Sent batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(allTokens.length / batchSize)}`);
-        }
-
-        console.log(`\n📊 Past Questions Send Summary:`);
-        console.log(`   Total tokens: ${allTokens.length}`);
-        console.log(`   ✅ Successful: ${successCount}`);
-        console.log(`   ❌ Failed: ${failCount}`);
-      } else {
-        console.log('No tokens to send to (all users may be offline or sender was only user)');
-      }
-
-      console.log('=== End Past Questions Notification Debug ===\n');
-    } catch (err) {
-      console.error('Error sending past questions notifications:', err.message);
-      console.error(err);
-    }
+    const userIds = await getUserIdsByRole(null);
+    const { tokens, tokenMetaMap } = await collectUserTokens(userIds, ["student", "admin"], senderId);
+    const sendSummary = await sendMulticastWithCleanup(tokens, payload, tokenMetaMap);
+    console.log(`Past questions send summary: ${sendSummary.successCount}/${sendSummary.totalTokens} sent`);
 
     return null;
   } catch (err) {
@@ -1377,72 +921,93 @@ exports.sendPastQuestionsNotification = onDocumentCreated({
 // ============================================================================
 
 /**
- * Clean up invalid FCM tokens. Runs daily.
+ * Validates active FCM tokens using dry-run multicast and removes permanently unregistered tokens.
+ * Runs daily.
  */
-exports.cleanupInvalidTokens = onSchedule("every 24 hours", async (event) => {
+exports.cleanupInvalidTokens = onSchedule("every 24 hours", async () => {
   try {
-    const tokensSnapshot = await admin.firestore()
-      .collection("user_tokens")
-      .get();
+    const db = admin.firestore();
+    const tokensSnapshot = await db.collection("user_tokens").get();
 
     if (tokensSnapshot.empty) {
       console.log("No tokens to clean up");
       return null;
     }
 
-    const tokens = tokensSnapshot.docs.map((doc) => ({
-      token: doc.id,
-      data: doc.data(),
-    }));
+    const tokenEntries = [];
+    const docsWithoutToken = [];
 
-    for (let i = 0; i < tokens.length; i += 500) {
-      const batch = tokens.slice(i, i + 500);
-      const tokenValues = batch.map((t) => t.token);
+    tokensSnapshot.docs.forEach((doc) => {
+      const data = doc.data();
+      if (data.isActive === false) {
+        return;
+      }
+      const token = data.token || doc.id;
+      if (!token || typeof token !== "string") {
+        docsWithoutToken.push(doc.ref);
+        return;
+      }
+      tokenEntries.push({
+        docRef: doc.ref,
+        token,
+        userId: data.userId || null,
+      });
+    });
+
+    if (docsWithoutToken.length > 0) {
+      await Promise.all(docsWithoutToken.map((ref) => ref.delete()));
+    }
+
+    let totalRemoved = 0;
+
+    for (let i = 0; i < tokenEntries.length; i += FCM_MULTICAST_BATCH_SIZE) {
+      const batch = tokenEntries.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
+      const tokenValues = batch.map((item) => item.token);
 
       try {
-        const response = await admin.messaging().sendEachForMulticast({
-          data: {test: "true"},
-          tokens: tokenValues,
-        });
+        // dryRun = true validates tokens against FCM without delivering a notification
+        const response = await admin.messaging().sendEachForMulticast(
+          {
+            data: { test: "true" },
+            tokens: tokenValues,
+          },
+          true
+        );
 
         if (response.failureCount > 0) {
-          const failedTokens = [];
+          const invalidEntries = [];
           response.responses.forEach((resp, idx) => {
-            if (!resp.success) {
-              failedTokens.push(batch[idx].token);
+            if (!resp.success && isInvalidTokenError(resp.error)) {
+              invalidEntries.push(batch[idx]);
             }
           });
 
-          const deletePromises = failedTokens.map(async (token) => {
-            const tokenData = batch.find((t) => t.token === token)?.data;
-            const userId = tokenData?.userId;
+          await Promise.all(
+            invalidEntries.map(async (entry) => {
+              await entry.docRef.delete();
+              if (entry.userId) {
+                await db
+                  .collection("users")
+                  .doc(entry.userId)
+                  .collection("tokens")
+                  .doc(entry.token)
+                  .delete()
+                  .catch(() => {});
+              }
+            })
+          );
 
-            await admin.firestore()
-              .collection("user_tokens")
-              .doc(token)
-              .delete();
-
-            if (userId) {
-              await admin.firestore()
-                .collection("users")
-                .doc(userId)
-                .collection("tokens")
-                .doc(token)
-                .delete();
-            }
-          });
-
-          await Promise.all(deletePromises);
-          console.log(`Deleted ${failedTokens.length} invalid tokens`);
+          totalRemoved += invalidEntries.length;
+          console.log(`Deleted ${invalidEntries.length} invalid tokens in batch ${Math.floor(i / FCM_MULTICAST_BATCH_SIZE) + 1}`);
         }
       } catch (error) {
-        console.error(`Error checking token batch ${i}-${i + 500}:`, error);
+        console.error(`Error validating token batch ${i}-${i + FCM_MULTICAST_BATCH_SIZE}:`, error);
       }
     }
 
-    return {success: true};
+    return { success: true, totalRemoved };
   } catch (error) {
     console.error("Error cleaning up tokens:", error);
-    return {error: error.message};
+    return { error: error.message };
   }
-}); 
+});
