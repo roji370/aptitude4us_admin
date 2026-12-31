@@ -5,6 +5,7 @@ export interface Subscription {
   userId: string;
   planId: string;
   planName: string;
+  subscriptionPeriod?: string;
   startDate: Date | Timestamp;
   endDate: Date | Timestamp;
   examDate?: Date | Timestamp | null;
