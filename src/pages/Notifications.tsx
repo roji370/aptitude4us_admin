@@ -224,6 +224,7 @@ const Notifications: React.FC = () => {
         currentUser.uid,
         selectedUsers,
         type === 'course' ? courseId : undefined,
+        undefined,
         link || undefined
       );
 
